@@ -471,12 +471,19 @@ mod tests {
             "a second waiter does not also receive it"
         );
 
-        // Two events, two waiters: the permits queue instead of fanning out.
+        // Two notifications with no waiter in between are coalesced into one
+        // stored permit, not queued into two: exactly what the doc means by a
+        // coalescing hint rather than a message queue.
         notify.notify_one();
         notify.notify_one();
-        assert!(Box::pin(notify.notified()).now_or_never().is_some());
-        assert!(Box::pin(notify.notified()).now_or_never().is_some());
-        assert!(Box::pin(notify.notified()).now_or_never().is_none());
+        assert!(
+            Box::pin(notify.notified()).now_or_never().is_some(),
+            "the coalesced notification wakes one waiter"
+        );
+        assert!(
+            Box::pin(notify.notified()).now_or_never().is_none(),
+            "and it is not delivered twice"
+        );
     }
 
     #[cfg(any(windows, target_os = "linux"))]
