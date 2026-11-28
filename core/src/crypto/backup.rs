@@ -108,7 +108,9 @@ fn derive_key_pbkdf2(passphrase: &str, salt: &[u8]) -> [u8; KEY_LEN] {
 /// propagate — callers use this to probe candidate formats in order.
 fn try_decrypt(key: &[u8; KEY_LEN], nonce_bytes: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
-    let nonce = XNonce::from_slice(nonce_bytes);
+    let nonce_arr = <[u8; 24]>::try_from(&(nonce_bytes)[..])
+        .expect("nonce: nonce is a 24-byte array");
+    let nonce = &XNonce::from(nonce_arr);
     cipher.decrypt(nonce, ciphertext).ok()
 }
 
@@ -187,7 +189,9 @@ fn encrypt_backup_inner(
 
     // Initialize cipher and encrypt
     let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| IronCoreError::CryptoError)?;
-    let nonce = XNonce::from_slice(&nonce_bytes);
+    let nonce_arr = <[u8; 24]>::try_from(&(&nonce_bytes)[..])
+        .expect("nonce: nonce is a 24-byte array");
+    let nonce = &XNonce::from(nonce_arr);
 
     let ciphertext = cipher
         .encrypt(nonce, payload.as_bytes())
@@ -432,7 +436,9 @@ mod tests {
 
         let key = derive_key_pbkdf2(passphrase, &salt_bytes);
         let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
-        let nonce = XNonce::from_slice(&nonce_bytes);
+        let nonce_arr = <[u8; 24]>::try_from(&(&nonce_bytes)[..])
+            .expect("nonce: nonce is a 24-byte array");
+        let nonce = &XNonce::from(nonce_arr);
         let ciphertext = cipher.encrypt(nonce, payload.as_bytes()).unwrap();
 
         let mut combined = Vec::new();
@@ -460,7 +466,9 @@ mod tests {
         let mut nonce_bytes = [0u8; NONCE_LEN];
         OsRng.fill_bytes(&mut nonce_bytes);
         let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
-        let nonce = XNonce::from_slice(&nonce_bytes);
+        let nonce_arr = <[u8; 24]>::try_from(&(&nonce_bytes)[..])
+            .expect("nonce: nonce is a 24-byte array");
+        let nonce = &XNonce::from(nonce_arr);
         let ciphertext = cipher.encrypt(nonce, payload.as_bytes()).unwrap();
 
         let mut combined = Vec::new();

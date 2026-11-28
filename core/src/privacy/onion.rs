@@ -181,7 +181,9 @@ pub fn construct_onion(
         // Encrypt payload for destination
         let cipher = XChaCha20Poly1305::new(&key);
         let payload_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 0);
-        let payload_nonce = chacha20poly1305::XNonce::from_slice(&payload_nonce_bytes);
+        let payload_nonce_arr = <[u8; 24]>::try_from(&(&payload_nonce_bytes)[..])
+            .expect("payload_nonce: nonce is a 24-byte array");
+        let payload_nonce = &chacha20poly1305::XNonce::from(payload_nonce_arr);
 
         let encrypted_payload = cipher
             .encrypt(
@@ -221,7 +223,9 @@ pub fn construct_onion(
         // Encrypt routing info and payload for destination
         let cipher = XChaCha20Poly1305::new(&key);
         let routing_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 0);
-        let routing_nonce = chacha20poly1305::XNonce::from_slice(&routing_nonce_bytes);
+        let routing_nonce_arr = <[u8; 24]>::try_from(&(&routing_nonce_bytes)[..])
+            .expect("routing_nonce: nonce is a 24-byte array");
+        let routing_nonce = &chacha20poly1305::XNonce::from(routing_nonce_arr);
 
         let encrypted_routing_info = cipher
             .encrypt(
@@ -234,7 +238,9 @@ pub fn construct_onion(
             .map_err(|_| OnionError::EncryptionFailed)?;
 
         let payload_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 1);
-        let payload_nonce = chacha20poly1305::XNonce::from_slice(&payload_nonce_bytes);
+        let payload_nonce_arr = <[u8; 24]>::try_from(&(&payload_nonce_bytes)[..])
+            .expect("payload_nonce: nonce is a 24-byte array");
+        let payload_nonce = &chacha20poly1305::XNonce::from(payload_nonce_arr);
 
         let encrypted_payload = cipher
             .encrypt(
@@ -298,7 +304,9 @@ pub fn construct_onion(
             // Encrypt combined payload
             let cipher = XChaCha20Poly1305::new(&key);
             let payload_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 0);
-            let payload_nonce = chacha20poly1305::XNonce::from_slice(&payload_nonce_bytes);
+            let payload_nonce_arr = <[u8; 24]>::try_from(&(&payload_nonce_bytes)[..])
+                .expect("payload_nonce: nonce is a 24-byte array");
+            let payload_nonce = &chacha20poly1305::XNonce::from(payload_nonce_arr);
 
             let encrypted_payload = cipher
                 .encrypt(
@@ -351,7 +359,9 @@ pub fn construct_onion(
 
             let cipher = XChaCha20Poly1305::new(&key);
             let routing_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 0);
-            let routing_nonce = chacha20poly1305::XNonce::from_slice(&routing_nonce_bytes);
+            let routing_nonce_arr = <[u8; 24]>::try_from(&(&routing_nonce_bytes)[..])
+                .expect("routing_nonce: nonce is a 24-byte array");
+            let routing_nonce = &chacha20poly1305::XNonce::from(routing_nonce_arr);
 
             // Encrypt routing info (next hop) and remaining layers
             let encrypted_routing_info = cipher
@@ -365,7 +375,9 @@ pub fn construct_onion(
                 .map_err(|_| OnionError::EncryptionFailed)?;
 
             let payload_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 1);
-            let payload_nonce = chacha20poly1305::XNonce::from_slice(&payload_nonce_bytes);
+            let payload_nonce_arr = <[u8; 24]>::try_from(&(&payload_nonce_bytes)[..])
+                .expect("payload_nonce: nonce is a 24-byte array");
+            let payload_nonce = &chacha20poly1305::XNonce::from(payload_nonce_arr);
 
             let encrypted_payload = cipher
                 .encrypt(
@@ -445,10 +457,14 @@ pub fn peel_layer(
 
             // Try to decrypt routing_info - if empty, we're at the destination
             let routing_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 0);
-            let routing_nonce = chacha20poly1305::XNonce::from_slice(&routing_nonce_bytes);
+            let routing_nonce_arr = <[u8; 24]>::try_from(&(&routing_nonce_bytes)[..])
+                .expect("routing_nonce: nonce is a 24-byte array");
+            let routing_nonce = &chacha20poly1305::XNonce::from(routing_nonce_arr);
 
             let payload_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 1);
-            let payload_nonce = chacha20poly1305::XNonce::from_slice(&payload_nonce_bytes);
+            let payload_nonce_arr = <[u8; 24]>::try_from(&(&payload_nonce_bytes)[..])
+                .expect("payload_nonce: nonce is a 24-byte array");
+            let payload_nonce = &chacha20poly1305::XNonce::from(payload_nonce_arr);
 
             let routing_info_plaintext = if classical_layer.encrypted_routing_info.is_empty() {
                 vec![]
@@ -521,7 +537,9 @@ pub fn peel_layer(
             // Decrypt payload
             let cipher = XChaCha20Poly1305::new(&key);
             let payload_nonce_bytes = derive_nonce(shared_secret.as_bytes(), 0);
-            let payload_nonce = chacha20poly1305::XNonce::from_slice(&payload_nonce_bytes);
+            let payload_nonce_arr = <[u8; 24]>::try_from(&(&payload_nonce_bytes)[..])
+                .expect("payload_nonce: nonce is a 24-byte array");
+            let payload_nonce = &chacha20poly1305::XNonce::from(payload_nonce_arr);
 
             let payload_plaintext = cipher
                 .decrypt(
@@ -590,7 +608,7 @@ pub fn construct_classical_onion(
 /// Derive a 32-byte encryption key from a shared secret
 fn derive_layer_key(shared_secret: &[u8]) -> chacha20poly1305::Key {
     let key_bytes = blake3::derive_key("SCMessenger-onion-layer-key-v1", shared_secret);
-    *chacha20poly1305::Key::from_slice(&key_bytes)
+    chacha20poly1305::Key::from(key_bytes)
 }
 
 /// Derive a 24-byte nonce deterministically from a shared secret and counter
