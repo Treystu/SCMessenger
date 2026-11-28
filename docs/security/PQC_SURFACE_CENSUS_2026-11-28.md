@@ -13,19 +13,19 @@ than to trigger an emergency change.
 
 ## Summary
 
-| Surface | Priority | Algorithm today | PQ or hybrid? | Long-lived? |
-|---|---|---|---|---|
-| Identity key bundle signatures | 1 | Ed25519 **and** ML-DSA-65, both required (v3 bundle) | **Hybrid today** | yes — identity keys are stable |
-| Message envelope signatures | 1 | Ed25519 only (v1 and v2 envelopes) | **No** — ECC-only | no — per message |
-| Invite / relay tokens | 2 | Ed25519 + optional ML-DSA-65 | Hybrid when the PQ signature is present | yes — invite lifetime |
-| Message key exchange (V2 ratcheted envelope) | 2 | X25519 + ML-KEM-768 hybrid | **Hybrid today** | session lifetime |
-| Message key exchange (V1 envelope) | 2 | X25519 only | **No** — ECC-only | session lifetime |
-| Stored data at rest | 2 | XChaCha20-Poly1305 under a session key | Symmetric; HNDL risk is the KEX rows above | yes — stored messages |
-| Backups / exports | 2 | XChaCha20-Poly1305; Blake3 (device-bound) or Argon2id (user export) | Symmetric only | yes — user-held files |
-| Android release signing | 3 | JKS/PKCS12 keystore (RSA or EC per key) | No — no PQ code signing exists to adopt | yes — app signing identity |
-| Apple release signing | 3 | Apple codesign (ECDSA P-256) | No | yes |
-| TLS (WebSocket transport) | 4 | rustls 1.3, webpki roots (ECDHE + RSA/ECDSA auth) | No | per connection |
-| Third-party crypto crates | with rows | ed25519-dalek 2.1, x25519-dalek 2.0, curve25519-dalek 4.1, ml-dsa 0.1.1, libcrux-ml-kem, chacha20poly1305, argon2, blake3 | PQ available for KEM and signatures | n/a |
+| Surface | Priority | Algorithm today | PQ or hybrid? | Long-lived? | Migration date or rationale |
+|---|---|---|---|---|---|
+| Identity key bundle signatures | 1 | Ed25519 **and** ML-DSA-65, both required (v3 bundle) | **Hybrid today** | yes — identity keys are stable | No date. Retire the legacy Ed25519-only accept path when the fleet reports no pre-v3 bundles (operator, compatibility). |
+| Message envelope signatures | 1 | Ed25519 only (v1 and v2 envelopes) | **No** — ECC-only | no — per message | 2030 target: envelope v3 carrying an ML-DSA-65 signature over the same tagged bytes, both required (operator: wire format / API contract). |
+| Invite / relay tokens | 2 | Ed25519 + optional ML-DSA-65 | Hybrid when the PQ signature is present | yes — invite lifetime | No date; follows the identity-bundle rule. |
+| Message key exchange (V2 ratcheted envelope) | 2 | X25519 + ML-KEM-768 hybrid | **Hybrid today** | session lifetime | No migration needed; V2 is already hybrid. |
+| Message key exchange (V1 envelope) | 2 | X25519 only | **No** — ECC-only | session lifetime | No date in the tree. Retire V1 acceptance (operator: compatibility); 2030 is the planning target to stop accepting it. |
+| Stored data at rest | 2 | XChaCha20-Poly1305 under a session key | Symmetric; HNDL risk is the KEX rows above | yes — stored messages | No date; inherits its posture from the key-exchange rows, not from the AEAD. |
+| Backups / exports | 2 | XChaCha20-Poly1305; Blake3 (device-bound) or Argon2id (user export) | Symmetric only | yes — user-held files | No migration: the cipher is not the exposure; passphrase strength is the control. |
+| Android release signing | 3 | JKS/PKCS12 keystore (RSA or EC per key) | No | yes — app signing identity | No-migration rationale: no PQ code signing exists on Google Play to adopt. Revisit when it ships. |
+| Apple release signing | 3 | Apple codesign (ECDSA P-256) | No | yes | No-migration rationale: no PQ code signing exists in the Apple toolchain. Revisit when it ships. |
+| TLS (WebSocket transport) | 4 | rustls 1.3, webpki roots (ECDHE + RSA/ECDSA auth) | No | per connection | 2030 target, gated on rustls shipping a hybrid group; this project cannot decide it alone and no date is set here. |
+| Third-party crypto crates | with rows | ed25519-dalek 2.1, x25519-dalek 2.0, curve25519-dalek 4.1, ml-dsa 0.1.1, libcrux-ml-kem, chacha20poly1305, argon2, blake3 | PQ available for KEM and signatures | n/a | No new dependency required; the PQ half is already in the tree. |
 
 ## Row 1 — Identity key bundle signatures (priority 1)
 
