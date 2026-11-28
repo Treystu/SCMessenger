@@ -544,10 +544,12 @@ impl DiscoveryScheduler {
     /// was applied (the caller must attempt immediately), `false` when nothing
     /// was pending.
     ///
-    /// Crate-internal primitive: it has no notion of the due time, so callers
-    /// outside this crate must use
+    /// Test-only fixture: it has no notion of the due time, and applying a
+    /// reset early is exactly the defect #497 item 3 reports, so it is not
+    /// compiled into a production build at all. Production callers use
     /// [`apply_pending_reset_if_due`](Self::apply_pending_reset_if_due).
-    pub(crate) fn apply_pending_reset(&self) -> bool {
+    #[cfg(test)]
+    fn apply_pending_reset(&self) -> bool {
         let now = self.clock.now_ms();
         let applied = {
             let mut st = self.state.write();
