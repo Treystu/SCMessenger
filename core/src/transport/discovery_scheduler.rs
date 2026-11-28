@@ -516,10 +516,28 @@ impl DiscoveryScheduler {
     /// (`coalesce_window_ms` over the live inputs). Returns `true` when a reset
     /// was applied (the caller must attempt immediately).
     pub fn apply_pending_reset_if_due(&self) -> bool {
-        match self.pending_reset_due_in() {
-            Some(due_in) if due_in.is_zero() => self.apply_pending_reset(),
-            _ => false,
+        let now = self.clock.now_ms();
+        let mut st = self.state.write();
+        let Some(kind) = st.pending_reset else {
+            return false;
+        };
+        // The due decision is taken under the same write lock that applies the
+        // reset, so a concurrent event cannot install a pending reset that the
+        // apply consumes without its own window having ended.
+        match self.pending_due_ms(&st) {
+            Some(due) if now >= due => {}
+            _ => return false,
         }
+        let (interval_ms, attempts, peers) = self.apply_reset(&mut st, now, kind);
+        tracing::info!(
+            "[DISCOVERY] event={} transport={} phase=aggressive interval_ms={} attempt={} peers={} (deferred reset applied at window end)",
+            kind,
+            self.transport.as_str(),
+            interval_ms,
+            attempts,
+            peers
+        );
+        true
     }
 
     /// Apply the coalesced reset now, due or not. Returns `true` when a reset
