@@ -108,7 +108,7 @@ fn derive_key_pbkdf2(passphrase: &str, salt: &[u8]) -> [u8; KEY_LEN] {
 /// propagate — callers use this to probe candidate formats in order.
 fn try_decrypt(key: &[u8; KEY_LEN], nonce_bytes: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
     let cipher = XChaCha20Poly1305::new_from_slice(key).ok()?;
-    let nonce_arr = <[u8; 24]>::try_from(&(nonce_bytes)[..])
+    let nonce_arr = <[u8; 24]>::try_from(nonce_bytes)
         .expect("nonce: nonce is a 24-byte array");
     let nonce = &XNonce::from(nonce_arr);
     cipher.decrypt(nonce, ciphertext).ok()

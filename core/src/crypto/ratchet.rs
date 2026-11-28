@@ -853,7 +853,7 @@ impl RatchetSession {
             .skipped_keys
             .get(&(their_dh.to_bytes(), message_number))
         {
-            let nonce_obj_arr = <[u8; 24]>::try_from(&(nonce)[..])
+            let nonce_obj_arr = <[u8; 24]>::try_from(nonce)
                 .expect("nonce_obj: nonce is a 24-byte array");
             let nonce_obj = &XNonce::from(nonce_obj_arr);
             let cipher = XChaCha20Poly1305::new_from_slice(message_key.as_bytes())
@@ -888,7 +888,7 @@ impl RatchetSession {
 
         let message_key = cloned.get_message_key(&their_dh, message_number)?;
 
-        let nonce_obj_arr = <[u8; 24]>::try_from(&(nonce)[..])
+        let nonce_obj_arr = <[u8; 24]>::try_from(nonce)
             .expect("nonce_obj: nonce is a 24-byte array");
         let nonce_obj = &XNonce::from(nonce_obj_arr);
         let cipher = XChaCha20Poly1305::new_from_slice(message_key.as_bytes())
@@ -991,7 +991,7 @@ impl RatchetSession {
                 }
             };
 
-            let nonce_obj_arr = <[u8; 24]>::try_from(&(nonce)[..])
+            let nonce_obj_arr = <[u8; 24]>::try_from(nonce)
                 .expect("nonce_obj: nonce is a 24-byte array");
             let nonce_obj = &XNonce::from(nonce_obj_arr);
             let cipher = match XChaCha20Poly1305::new_from_slice(message_key.as_bytes()) {
