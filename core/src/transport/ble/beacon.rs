@@ -107,8 +107,8 @@ impl BeaconBuilder {
         let hash = hasher.finalize();
         nonce_bytes[4..24].copy_from_slice(&hash.as_bytes()[0..20]);
 
-        let nonce_arr = <[u8; 24]>::try_from(&(&nonce_bytes)[..])
-            .expect("nonce: nonce is a 24-byte array");
+        let nonce_arr =
+            <[u8; 24]>::try_from(&(&nonce_bytes)[..]).expect("nonce: nonce is a 24-byte array");
         let nonce = &chacha20poly1305::XNonce::from(nonce_arr);
 
         let plaintext = payload.to_bytes();

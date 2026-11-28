@@ -141,8 +141,8 @@ pub fn encrypt_message(
     // Generate random nonce (24 bytes for XChaCha20)
     let mut nonce_bytes = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce_arr = <[u8; 24]>::try_from(&(&nonce_bytes)[..])
-        .expect("nonce: nonce is a 24-byte array");
+    let nonce_arr =
+        <[u8; 24]>::try_from(&(&nonce_bytes)[..]).expect("nonce: nonce is a 24-byte array");
     let nonce = &XNonce::from(nonce_arr);
 
     // Encrypt with AAD (Additional Authenticated Data)
@@ -209,8 +209,8 @@ pub fn decrypt_message(
     let mut symmetric_key = derive_key(shared_secret.as_bytes());
 
     // Reconstruct nonce
-    let nonce_arr = <[u8; 24]>::try_from(&(&envelope.nonce)[..])
-        .expect("nonce: nonce is a 24-byte array");
+    let nonce_arr =
+        <[u8; 24]>::try_from(&(&envelope.nonce)[..]).expect("nonce: nonce is a 24-byte array");
     let nonce = &XNonce::from(nonce_arr);
 
     // Decrypt with AAD (must match the sender public key used during encryption)
