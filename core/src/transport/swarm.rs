@@ -5991,7 +5991,7 @@ pub async fn start_swarm_with_config(
                                                             engine.record_message_activity(&pending.target_peer.to_string());
                                                             // Update peer reliability score on successful delivery
                                                             let peer_bytes = extract_peer_id_bytes(&pending.target_peer.to_bytes());
-                                                            engine.base_engine_mut().local_cell_mut().update_reliability(&peer_bytes, true);
+                                                            engine.note_delivery_outcome(Some(&peer_bytes), true);
                                                         }
                                                     }
                                                     tracing::info!("[OK] Message delivered successfully to {} ({}ms)", pending.target_peer, latency_ms);
@@ -6053,7 +6053,7 @@ pub async fn start_swarm_with_config(
                                             if let Some(ref mut engine) = guard.as_mut() {
                                                 engine.record_unreachable_peer(&pending.target_peer.to_string());
                                                 let peer_bytes = extract_peer_id_bytes(&pending.target_peer.to_bytes());
-                                                engine.base_engine_mut().local_cell_mut().update_reliability(&peer_bytes, false);
+                                                engine.note_delivery_outcome(Some(&peer_bytes), false);
                                             }
                                         }
                                         // DRIFT FALLBACK: the direct route failed (e.g. stale
@@ -7531,7 +7531,7 @@ pub async fn start_swarm_with_config(
                                     {
                                         let mut guard = routing_engine_handle.write();
                                         if let Some(ref mut engine) = guard.as_mut() {
-                                            engine.base_engine_mut().local_cell_mut().mark_as_gateway(&gw_bytes, true);
+                                            engine.note_gateway_observed(Some(&gw_bytes));
                                         }
                                     }
 
