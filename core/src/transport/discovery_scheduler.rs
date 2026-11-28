@@ -540,16 +540,16 @@ impl DiscoveryScheduler {
         true
     }
 
-    /// Apply the coalesced reset now, due or not. Returns `true` when a reset
-    /// was applied (the caller must attempt immediately), `false` when nothing
-    /// was pending.
+    /// Apply the coalesced reset now. Returns `true` when a reset was applied
+    /// (the caller must attempt immediately), `false` when nothing was pending.
     ///
-    /// Test-only fixture: it has no notion of the due time, and applying a
-    /// reset early is exactly the defect #497 item 3 reports, so it is not
-    /// compiled into a production build at all. Production callers use
-    /// [`apply_pending_reset_if_due`](Self::apply_pending_reset_if_due).
-    #[cfg(test)]
-    fn apply_pending_reset(&self) -> bool {
+    /// This applies what it is told: it is for a caller that has already
+    /// measured the window on this same clock - the CLI dial loop, which sleeps
+    /// exactly [`pending_reset_due_in`](Self::pending_reset_due_in) before
+    /// calling. A caller that has not measured the window must use
+    /// [`apply_pending_reset_if_due`](Self::apply_pending_reset_if_due), which
+    /// decides under the write lock (#497 item 3).
+    pub fn apply_pending_reset(&self) -> bool {
         let now = self.clock.now_ms();
         let applied = {
             let mut st = self.state.write();
