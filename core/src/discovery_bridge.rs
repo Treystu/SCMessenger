@@ -208,19 +208,13 @@ impl DiscoveryCoordinator {
     /// Apply the coalesced reset if it is actually due; `true` means attempt
     /// immediately.
     ///
-    /// The scheduler's own `apply_pending_reset` applies what it is told - it is
-    /// the primitive. The due-time invariant belongs here, with the caller that
-    /// also publishes [`Self::pending_reset_due_ms`], so a caller that arrives
-    /// early (timer granularity, or a wall-clock step backwards) cannot collapse
-    /// the coalescing window and defeat flap damping (#497 item 3).
+    /// A caller that arrives early (timer granularity, or a wall-clock step
+    /// backwards) must not collapse the coalescing window and defeat flap
+    /// damping, so this goes through the scheduler's due-gated entry point
+    /// rather than its crate-internal primitive (#497 item 3).
     pub fn apply_pending_reset(&self, transport: DiscoveryTransport) -> bool {
-        let Some(scheduler) = self.scheduler(transport) else {
-            return false;
-        };
-        match scheduler.pending_reset_due_in() {
-            Some(due_in) if due_in.is_zero() => scheduler.apply_pending_reset(),
-            _ => false,
-        }
+        self.scheduler(transport)
+            .is_some_and(|s| s.apply_pending_reset_if_due())
     }
 }
 

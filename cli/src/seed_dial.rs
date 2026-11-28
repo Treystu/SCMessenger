@@ -91,16 +91,12 @@ impl SeedDialClient {
 
     /// Apply the coalesced reset only if its window has actually ended.
     ///
-    /// The scheduler's `apply_pending_reset` applies what it is told - it is the
-    /// primitive. The due-time invariant belongs here, with the caller that owns
-    /// the timer, so a wake that lands early (timer granularity, or a wall-clock
-    /// step backwards) cannot collapse the coalescing window and defeat flap
-    /// damping (#497 item 3).
+    /// Delegates to the scheduler's due-gated entry point: the primitive that
+    /// applies what it is told is crate-internal, so a wake that lands early
+    /// (timer granularity, or a wall-clock step backwards) cannot collapse the
+    /// coalescing window and defeat flap damping (#497 item 3).
     fn apply_pending_reset_if_due(&self) -> bool {
-        match self.scheduler.pending_reset_due_in() {
-            Some(due_in) if due_in.is_zero() => self.scheduler.apply_pending_reset(),
-            _ => false,
-        }
+        self.scheduler.apply_pending_reset_if_due()
     }
 
     /// Sleep for `delay`, or return early when an affecting event arrives or

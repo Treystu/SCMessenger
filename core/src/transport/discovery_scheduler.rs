@@ -505,11 +505,31 @@ impl DiscoveryScheduler {
             .map(|due| Duration::from_millis(due.saturating_sub(now)))
     }
 
-    /// Apply the coalesced reset now. Call when the timer from
-    /// [`pending_reset_due_in`](Self::pending_reset_due_in) fired. Returns
-    /// `true` when a reset was applied (the caller must attempt immediately),
-    /// `false` when nothing was pending.
-    pub fn apply_pending_reset(&self) -> bool {
+    /// Apply the coalesced reset only if its window has ended.
+    ///
+    /// This is the only entry point reachable from outside this crate. The
+    /// primitive below applies what it is told, and leaving it reachable would
+    /// let any caller reintroduce the early apply that #497 item 3 reports; the
+    /// due-time comparison therefore lives here, next to
+    /// [`pending_reset_due_in`](Self::pending_reset_due_in), because the due
+    /// time is computed from configuration the caller cannot see
+    /// (`coalesce_window_ms` over the live inputs). Returns `true` when a reset
+    /// was applied (the caller must attempt immediately).
+    pub fn apply_pending_reset_if_due(&self) -> bool {
+        match self.pending_reset_due_in() {
+            Some(due_in) if due_in.is_zero() => self.apply_pending_reset(),
+            _ => false,
+        }
+    }
+
+    /// Apply the coalesced reset now, due or not. Returns `true` when a reset
+    /// was applied (the caller must attempt immediately), `false` when nothing
+    /// was pending.
+    ///
+    /// Crate-internal primitive: it has no notion of the due time, so callers
+    /// outside this crate must use
+    /// [`apply_pending_reset_if_due`](Self::apply_pending_reset_if_due).
+    pub(crate) fn apply_pending_reset(&self) -> bool {
         let now = self.clock.now_ms();
         let applied = {
             let mut st = self.state.write();
