@@ -8,7 +8,7 @@ import org.junit.Test
  * #797: a diagnostics stage that probed nothing must be distinguishable from one that passed.
  *
  * Read, not executed on this box (disk verdict BLOCKED, no Android toolchain run); the rail for
- * `android/**` runs these as JVM unit tests once Android CI executes again (#719).
+ * the android module runs these as JVM unit tests once Android CI executes again (#719).
  */
 class DiagnosticsStageSummaryTest {
 
