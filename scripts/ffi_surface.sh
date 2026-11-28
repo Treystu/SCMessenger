@@ -47,7 +47,16 @@ extract_swift_symbols() {
 
 # Find generated binding files
 KT_FILE=$(find "$ROOT_DIR/core/target/generated-sources" -name "api.kt" -o -name "scmessenger_core.kt" 2>/dev/null | head -1 || true)
-SWIFT_FILE=$(find "$ROOT_DIR/core/target/generated-sources" -name "SCMessengerCore.swift" 2>/dev/null | head -1 || true)
+# UniFFI can split the Swift surface across more than one file, and reading a
+# single hard-coded name would silently shrink the contract to whatever that
+# one file happens to declare (#818: uniffi 0.32 stopped emitting the
+# IronCoreError declaration into SCMessengerCore.swift, and a one-file read
+# would have recorded that loss as "the snapshot needs updating" instead of
+# asserting the surface still exists somewhere in the generated set). The
+# snapshot is therefore the union over every generated .swift file.
+SWIFT_FILES=()
+while IFS= read -r _swift; do SWIFT_FILES+=("$_swift"); done < <(find "$ROOT_DIR/core/target/generated-sources" -name '*.swift' 2>/dev/null | LC_ALL=C sort)
+SWIFT_FILE="${SWIFT_FILES[0]:-}"
 
 UPDATE=false
 if [[ "${1:-}" == "--update" ]]; then
@@ -98,7 +107,7 @@ else
 fi
 
 if [[ -n "$SWIFT_FILE" ]]; then
-    CURRENT_SWIFT=$(extract_swift_symbols "$SWIFT_FILE" || true)
+    CURRENT_SWIFT=$(for _f in "${SWIFT_FILES[@]}"; do extract_swift_symbols "$_f" || true; done | LC_ALL=C sort -u)
     if $UPDATE; then
         if [[ -z "$CURRENT_SWIFT" ]]; then
             echo "[FAIL] Refusing to write Swift snapshot: no symbols extracted from $SWIFT_FILE"
@@ -114,6 +123,9 @@ if [[ -n "$SWIFT_FILE" ]]; then
             EXPECTED_SWIFT=$(cat "$SNAPSHOT_DIR/swift-symbols.txt")
             if [[ "$CURRENT_SWIFT" != "$EXPECTED_SWIFT" ]]; then
                 echo "ERROR: Swift FFI surface changed without snapshot update"
+                echo "Swift files read (union):"
+                printf '  %s
+' "${SWIFT_FILES[@]}"
                 diff "$SNAPSHOT_DIR/swift-symbols.txt" <(echo "$CURRENT_SWIFT") || true
                 EXIT_CODE=1
             else
