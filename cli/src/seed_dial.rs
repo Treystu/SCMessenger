@@ -89,6 +89,20 @@ impl SeedDialClient {
         Duration::from_millis(self.scheduler.snapshot().interval_ms.max(1))
     }
 
+    /// Apply the coalesced reset only if its window has actually ended.
+    ///
+    /// The scheduler's `apply_pending_reset` applies what it is told - it is the
+    /// primitive. The due-time invariant belongs here, with the caller that owns
+    /// the timer, so a wake that lands early (timer granularity, or a wall-clock
+    /// step backwards) cannot collapse the coalescing window and defeat flap
+    /// damping (#497 item 3).
+    fn apply_pending_reset_if_due(&self) -> bool {
+        match self.scheduler.pending_reset_due_in() {
+            Some(due_in) if due_in.is_zero() => self.scheduler.apply_pending_reset(),
+            _ => false,
+        }
+    }
+
     /// Sleep for `delay`, or return early when an affecting event arrives or
     /// when a coalesced reset falls due: the wait is effectively
     /// `min(delay, pending reset due time)`, so a real change absorbed by flap
@@ -113,7 +127,7 @@ impl SeedDialClient {
                 _ = &mut sleep => return WaitOutcome::Elapsed,
                 _ = self.wake.notified() => return WaitOutcome::Woken,
                 _ = due => {
-                    if self.scheduler.apply_pending_reset() {
+                    if self.apply_pending_reset_if_due() {
                         return WaitOutcome::Woken;
                     }
                 }
@@ -407,6 +421,51 @@ mod tests {
             .expect("waiter task");
         assert_eq!(outcome, WaitOutcome::Woken);
         assert_eq!(client.scheduler.snapshot().resets, 2);
+        assert_eq!(client.scheduler.pending_reset_due_in(), None);
+    }
+
+    /// #497 item 3: a wake that lands early must not apply the deferred reset,
+    /// and a clock stepped backwards is refused the same way. The gate lives with
+    /// the caller that owns the due-time invariant, not in the scheduler.
+    #[test]
+    fn an_early_wake_does_not_apply_the_deferred_reset() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let clock = Arc::new(ManualClock(std::sync::atomic::AtomicU64::new(0)));
+        let scheduler = DiscoveryScheduler::new(
+            TransportClass::Internet,
+            scmessenger_core::transport::SchedulerConfig::for_transport(TransportClass::Internet),
+            clock.clone(),
+            Arc::new(scmessenger_core::transport::ThreadRngJitter),
+        );
+        let client = SeedDialClient::with_scheduler(scheduler);
+        assert!(client.emit(NetworkEvent::WifiChanged));
+        for _ in 0..3 {
+            client.scheduler.next_delay();
+        }
+        clock.0.store(100, SeqCst);
+        assert!(!client.emit(NetworkEvent::CellularChanged));
+        let resets = client.scheduler.snapshot().resets;
+
+        assert!(
+            !client.apply_pending_reset_if_due(),
+            "a wake inside the window is refused"
+        );
+        assert_eq!(client.scheduler.snapshot().resets, resets);
+        assert!(client.scheduler.pending_reset_due_in().is_some());
+
+        clock.0.store(0, SeqCst);
+        assert!(
+            !client.apply_pending_reset_if_due(),
+            "a clock stepped backwards is refused too"
+        );
+        assert_eq!(client.scheduler.snapshot().resets, resets);
+
+        clock.0.store(10_000, SeqCst);
+        assert!(
+            client.apply_pending_reset_if_due(),
+            "a wake at the due instant applies"
+        );
+        assert_eq!(client.scheduler.snapshot().resets, resets + 1);
         assert_eq!(client.scheduler.pending_reset_due_in(), None);
     }
 
