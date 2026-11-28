@@ -540,6 +540,38 @@ impl DiscoveryScheduler {
         true
     }
 
+    /// Apply the coalesced reset if the caller's measured wait covers its
+    /// window. Returns `true` when a reset was applied.
+    ///
+    /// For a caller whose timer slept `slept` and then woke: the due decision
+    /// uses that measured elapsed time as evidence (so a caller that waited the
+    /// window and then woke is not refused because its timer clock and the
+    /// scheduler clock disagree), while still refusing when a newer coalesce
+    /// installed a window the caller's wait does not cover. Comparison and
+    /// apply are under one write lock (#497 item 3).
+    pub fn apply_pending_reset_after(&self, slept: Duration) -> bool {
+        let now = self.clock.now_ms();
+        let effective = now.saturating_add(u64::try_from(slept.as_millis()).unwrap_or(u64::MAX));
+        let mut st = self.state.write();
+        let Some(kind) = st.pending_reset else {
+            return false;
+        };
+        match self.pending_due_ms(&st) {
+            Some(due) if effective >= due => {}
+            _ => return false,
+        }
+        let (interval_ms, attempts, peers) = self.apply_reset(&mut st, now, kind);
+        tracing::info!(
+            "[DISCOVERY] event={} transport={} phase=aggressive interval_ms={} attempt={} peers={} (deferred reset applied at window end)",
+            kind,
+            self.transport.as_str(),
+            interval_ms,
+            attempts,
+            peers
+        );
+        true
+    }
+
     /// Apply the coalesced reset now. Returns `true` when a reset was applied
     /// (the caller must attempt immediately), `false` when nothing was pending.
     ///
