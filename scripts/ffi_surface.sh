@@ -126,6 +126,14 @@ if [[ -n "$SWIFT_FILE" ]]; then
                 echo "Swift files read (union):"
                 printf '  %s
 ' "${SWIFT_FILES[@]}"
+                # Diagnostic for a declaration that left the extracted set: the
+                # dropped name is printed as it actually appears in the generated
+                # file, so a keyword/visibility change in the generator is
+                # visible instead of being guessed at.
+                for _sym in IronCoreError uniffiCloneHandle NoHandle; do
+                    echo "---- generated lines naming $_sym:"
+                    grep -n -F "$_sym" "$SWIFT_FILE" || echo "  (none)"
+                done
                 diff "$SNAPSHOT_DIR/swift-symbols.txt" <(echo "$CURRENT_SWIFT") || true
                 EXIT_CODE=1
             else
