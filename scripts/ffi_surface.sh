@@ -136,10 +136,6 @@ if [[ -n "$SWIFT_FILE" ]]; then
                 grep -n -E '^[[:space:]]*(public|open)[[:space:]]+(enum|indirect enum)[[:space:]]' "$SWIFT_FILE" || echo "  (none)"
                 # The extraction is printed in full so the diff can be read
                 # against the file instead of guessed at (rule 15: prints all).
-                echo "---- generated Swift decls naming an Error type:"
-                grep -n -E '^[[:space:]]*(public|open)[[:space:]]+(enum|struct|class|typealias)[[:space:]]+[A-Za-z]*Error' "$SWIFT_FILE" || echo "  (none)"
-                echo "---- generated Swift decls naming any enum (all):"
-                grep -n -E '^[[:space:]]*(public|open)[[:space:]]+(enum|indirect enum)[[:space:]]' "$SWIFT_FILE" || echo "  (none)"
                 echo "---- extracted Swift surface ($(printf '%s
 ' "$CURRENT_SWIFT" | wc -l) lines):"
                 printf '%s
