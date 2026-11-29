@@ -134,6 +134,15 @@ if [[ -n "$SWIFT_FILE" ]]; then
                     echo "---- generated lines naming $_sym:"
                     grep -n -F "$_sym" "$SWIFT_FILE" || echo "  (none)"
                 done
+                # The extraction is printed in full so the diff can be read
+                # against the file instead of guessed at (rule 15: prints all).
+                echo "---- extracted Swift surface ($(printf '%s
+' "$CURRENT_SWIFT" | wc -l) lines):"
+                printf '%s
+' "$CURRENT_SWIFT"
+                echo "---- first 6 generated lines around the NoHandle block:"
+                sed -n '1,6p' "$SWIFT_FILE"
+                sed -n '696,702p' "$SWIFT_FILE"
                 diff "$SNAPSHOT_DIR/swift-symbols.txt" <(echo "$CURRENT_SWIFT") || true
                 EXIT_CODE=1
             else
