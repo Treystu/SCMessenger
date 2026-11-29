@@ -107,7 +107,7 @@ else
 fi
 
 if [[ -n "$SWIFT_FILE" ]]; then
-    CURRENT_SWIFT=$(for _f in "${SWIFT_FILES[@]}"; do extract_swift_symbols "$_f" || true; done | LC_ALL=C sort -u)
+    CURRENT_SWIFT=$(for _f in "${SWIFT_FILES[@]}"; do extract_swift_symbols "$_f" || true; done | LC_ALL=C sort)
     if $UPDATE; then
         if [[ -z "$CURRENT_SWIFT" ]]; then
             echo "[FAIL] Refusing to write Swift snapshot: no symbols extracted from $SWIFT_FILE"
@@ -136,6 +136,12 @@ if [[ -n "$SWIFT_FILE" ]]; then
                 done
                 # The extraction is printed in full so the diff can be read
                 # against the file instead of guessed at (rule 15: prints all).
+                echo "---- generated Swift decls naming an Error type:"
+                grep -n -E '^[[:space:]]*(public|open)[[:space:]]+(enum|struct|class|typealias)[[:space:]]+[A-Za-z]*Error' "$SWIFT_FILE" || echo "  (none)"
+                echo "---- generated Swift decls naming any enum (all):"
+                grep -n -E '^[[:space:]]*(public|open)[[:space:]]+(enum|indirect enum)[[:space:]]' "$SWIFT_FILE" || echo "  (none)"
+                echo "---- converter definition site for IronCoreError:"
+                grep -n 'FfiConverterTypeIronCoreError' "$SWIFT_FILE" | head -3 || echo "  (none)"
                 echo "---- extracted Swift surface ($(printf '%s
 ' "$CURRENT_SWIFT" | wc -l) lines):"
                 printf '%s
