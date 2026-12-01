@@ -1059,8 +1059,16 @@ impl RelayCustodyStore {
             .collect();
 
         let mut groups: HashMap<String, (u64, Vec<Vec<u8>>)> = HashMap::new();
+        // A row that cannot be decoded still occupies the store, and without a
+        // custody_id it can neither be grouped nor aged. Skipping it made it
+        // immortal, so the "bounded trail" contract in the doc comment above held
+        // only for rows that parse (#460). No reader can decode it either, so the
+        // sweep removes it like any other expired row instead of leaving it to
+        // outlive the node.
+        let mut unreadable: Vec<Vec<u8>> = Vec::new();
         for (key, value) in self.backend.scan_prefix(CUSTODY_AUDIT_PREFIX.as_bytes())? {
             let Ok(transition) = bincode::deserialize::<CustodyTransition>(&value) else {
+                unreadable.push(key);
                 continue;
             };
             let group = groups
@@ -1079,6 +1087,10 @@ impl RelayCustodyStore {
                 self.backend.remove(key.as_slice())?;
                 purged += 1;
             }
+        }
+        for key in unreadable {
+            self.backend.remove(key.as_slice())?;
+            purged += 1;
         }
         if purged > 0 {
             self.backend.flush()?;
@@ -3480,6 +3492,40 @@ mod tests {
             updated_at_ms: accepted_at_ms,
             delivery_attempts: 0,
         }
+    }
+
+    /// #460: a transition row that cannot be decoded is still storage, and it has
+    /// no custody_id to group or age it by - so the sweep's `continue` made it
+    /// immortal and the trail could never reach its documented bound.
+    #[test]
+    fn custody_transition_purge_removes_unreadable_rows() {
+        let store = RelayCustodyStore::in_memory();
+        store
+            .backend
+            .put(
+                format!("{CUSTODY_AUDIT_PREFIX}corrupt_row").as_bytes(),
+                b"not bincode",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .backend
+                .count_prefix(CUSTODY_AUDIT_PREFIX.as_bytes())
+                .unwrap(),
+            1
+        );
+
+        let purged = store.purge_expired_custody_transitions(60_000).unwrap();
+
+        assert_eq!(purged, 1);
+        assert_eq!(
+            store
+                .backend
+                .count_prefix(CUSTODY_AUDIT_PREFIX.as_bytes())
+                .unwrap(),
+            0,
+            "an unreadable transition row must not outlive the retention sweep"
+        );
     }
 
     #[test]
