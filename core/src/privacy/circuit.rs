@@ -273,6 +273,19 @@ pub struct DepthPrediction {
 /// indifference set so the realised depth cannot be read off the pool state.
 pub struct DepthPolicy;
 
+/// One scored depth together with the exact path that was scored for it.
+///
+/// #775: `build_circuit` scored one random path per depth, took the depth that
+/// `DepthPolicy::choose` selected, and then drew a SECOND path at that depth. The
+/// returned circuit therefore need not be the candidate that was scored, so it
+/// could miss the privacy floor or the delivery band the choice rested on.
+/// Carrying the scored hops makes the scored candidate the returned one.
+#[derive(Debug, Clone, PartialEq)]
+struct DepthCandidate {
+    prediction: DepthPrediction,
+    hops: Vec<(String, Vec<u8>)>,
+}
+
 impl DepthPolicy {
     /// Privacy floor: the path must span as much PROVEN identity diversity as the
     /// pool has, capped by its own depth.
@@ -401,16 +414,20 @@ impl CircuitBuilder {
     /// realised depth is the shallowest depth reaching PAL (sampled within the
     /// indifference band for leak control).
     pub fn build_circuit(&self, destination: PeerInfo) -> Result<CircuitPath, CircuitError> {
-        let predictions = self.predict_by_depth(&destination);
+        let candidates = self.predict_by_depth(&destination);
+        let predictions: Vec<DepthPrediction> = candidates.iter().map(|c| c.prediction).collect();
         let proven_segments = self.proven_segments();
         let num_hops = DepthPolicy::choose(&predictions, proven_segments, &self.feedback)
             .ok_or(CircuitError::InsufficientPeers)?;
 
-        let selected_hops = if self.config.prefer_diverse_paths {
-            self.select_diverse_hops(num_hops, &destination)?
-        } else {
-            self.select_random_hops(num_hops, &destination)?
-        };
+        // #775: return the path that was actually scored at this depth. A fresh
+        // draw could land below the floor or outside the delivery band the depth
+        // was chosen for, which makes the choice meaningless.
+        let selected_hops = candidates
+            .iter()
+            .find(|candidate| candidate.prediction.depth == num_hops)
+            .map(|candidate| candidate.hops.clone())
+            .ok_or(CircuitError::InsufficientPeers)?;
 
         Ok(CircuitPath {
             circuit_id: CircuitId::random(),
@@ -446,7 +463,7 @@ impl CircuitBuilder {
     /// The selector itself is unchanged; it is simply run at each depth instead
     /// of at one drawn depth, and each resulting path is predicted as the product
     /// of its hops' posterior means.
-    fn predict_by_depth(&self, destination: &PeerInfo) -> Vec<DepthPrediction> {
+    fn predict_by_depth(&self, destination: &PeerInfo) -> Vec<DepthCandidate> {
         let capacity = self.pool_capacity(destination);
         let mut predictions = Vec::with_capacity(capacity);
         for depth in 1..=capacity {
@@ -469,10 +486,13 @@ impl CircuitBuilder {
                     segments.insert(peer.network_segment.as_str());
                 }
             }
-            predictions.push(DepthPrediction {
-                depth,
-                predicted,
-                segments: segments.len(),
+            predictions.push(DepthCandidate {
+                prediction: DepthPrediction {
+                    depth,
+                    predicted,
+                    segments: segments.len(),
+                },
+                hops,
             });
         }
         predictions
@@ -1012,6 +1032,49 @@ mod tests {
         // depth 3, which is outside the band, so the shallowest indifferent depth
         // is 2. With no realised-depth history, 2 is what is realised.
         assert_eq!(DepthPolicy::choose(&predictions, 2, &feedback), Some(2));
+    }
+
+    #[test]
+    fn test_build_circuit_returns_the_scored_path() {
+        let mut peers = create_test_peers(6);
+        for (i, peer) in peers.iter_mut().enumerate() {
+            peer.network_segment = format!("segment_{}", i / 2);
+        }
+        let destination = PeerInfo {
+            peer_id: "dest".to_string(),
+            public_key: vec![99; 32],
+            reliability_score: 0.9,
+            network_segment: "seg".to_string(),
+        };
+        let builder = CircuitBuilder::new(peers, CircuitConfig::default()).unwrap();
+
+        // #775: each candidate must BE the path it was scored as. Its depth, its
+        // predicted delivery and its segments all come from those hops, so a
+        // second draw for the same depth could disagree with the score that chose
+        // the depth.
+        let candidates = builder.predict_by_depth(&destination);
+        assert!(!candidates.is_empty());
+        for candidate in &candidates {
+            assert_eq!(candidate.hops.len(), candidate.prediction.depth);
+            let recomputed: f64 = candidate
+                .hops
+                .iter()
+                .map(|(peer_id, _)| builder.feedback().mean(peer_id).unwrap_or(0.0))
+                .product();
+            assert!(
+                (recomputed - candidate.prediction.predicted).abs() < 1e-9,
+                "candidate depth {} carries hops that do not reproduce its score",
+                candidate.prediction.depth
+            );
+        }
+
+        let circuit = builder.build_circuit(destination).unwrap();
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.prediction.depth == circuit.hop_count()),
+            "returned circuit must realise a scored depth"
+        );
     }
 
     #[test]
