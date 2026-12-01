@@ -505,16 +505,27 @@ impl DiscoveryScheduler {
             .map(|due| Duration::from_millis(due.saturating_sub(now)))
     }
 
-    /// Apply the coalesced reset now. Call when the timer from
+    /// Apply the coalesced reset if it is due. Call when the timer from
     /// [`pending_reset_due_in`](Self::pending_reset_due_in) fired. Returns
     /// `true` when a reset was applied (the caller must attempt immediately),
-    /// `false` when nothing was pending.
+    /// `false` when nothing was pending **or when it is not due yet**.
+    ///
+    /// #497 item 3: the due time is re-checked here, not assumed from the caller's
+    /// timer. A timer can fire early and the monotonic source behind `now_ms` can
+    /// step, and applying the reset early shortens the coalesce window and resets
+    /// backoff on evidence that has not matured - the opposite of what flap damping
+    /// is for. A caller that wakes early now gets `false` and keeps the pending
+    /// reset instead of spending it.
     pub fn apply_pending_reset(&self) -> bool {
         let now = self.clock.now_ms();
         let applied = {
             let mut st = self.state.write();
-            let pending = st.pending_reset;
-            pending.map(|kind| (kind, self.apply_reset(&mut st, now, kind)))
+            if self.pending_due_ms(&st).is_some_and(|due| now < due) {
+                None
+            } else {
+                let pending = st.pending_reset;
+                pending.map(|kind| (kind, self.apply_reset(&mut st, now, kind)))
+            }
         };
         match applied {
             Some((kind, (interval_ms, attempts, peers))) => {
@@ -1117,10 +1128,39 @@ mod tests {
         // Due exactly at the end of the 500 ms window: 200 ms from now.
         assert_eq!(s.pending_reset_due_in(), Some(Duration::from_millis(200)));
         let resets = s.snapshot().resets;
+        // #497 item 3: a caller that fires early does not spend the reset. The
+        // pending reset survives, and the window is unchanged.
+        assert!(!s.apply_pending_reset());
+        assert_eq!(s.snapshot().resets, resets);
+        assert_eq!(s.pending_reset_due_in(), Some(Duration::from_millis(200)));
+        clock.advance(200);
         assert!(s.apply_pending_reset());
         assert_eq!(s.snapshot().resets, resets + 1);
         assert_eq!(s.snapshot().last_event, Some("CellularChanged"));
         assert_eq!(s.pending_reset_due_in(), None);
+    }
+
+    #[test]
+    fn a_backward_clock_step_does_not_apply_the_pending_reset_early() {
+        // #497 item 3 named wall-clock steps as the case the caller timer cannot
+        // protect against. `now < due` must be treated as "not due" and must not
+        // panic on the saturating subtraction.
+        let clock = ManualClock::new();
+        let s = DiscoveryScheduler::new(
+            TransportClass::Internet,
+            SchedulerConfig::for_transport(TransportClass::Internet),
+            clock.clone(),
+            SeededJitter::new(42),
+        );
+        assert!(s.on_event(NetworkEvent::WifiChanged));
+        clock.advance(100);
+        assert!(!s.on_event(NetworkEvent::CellularChanged));
+        let resets = s.snapshot().resets;
+        // Simulate a step: rewind the clock to before the last reset.
+        clock.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(!s.apply_pending_reset());
+        assert_eq!(s.snapshot().resets, resets);
+        assert!(s.pending_reset_due_in().is_some(), "the reset is kept");
     }
 
     #[test]
