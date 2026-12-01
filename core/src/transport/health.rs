@@ -173,7 +173,12 @@ impl ConnectionStats {
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let age_ms = now_ms - self.last_activity;
+        // Wall-clock readings, so a backwards step (NTP correction, a suspend
+        // that rewinds the CMOS clock) can put `last_activity` ahead of `now`.
+        // Saturating keeps that reading as "just active" instead of panicking in
+        // a debug build and wrapping to ~u64::MAX ms (about 584 million years)
+        // in a release build, which would mark a peer that just spoke as stale.
+        let age_ms = now_ms.saturating_sub(self.last_activity);
 
         // Connection is healthy if:
         // 1. It's currently connected
@@ -193,7 +198,7 @@ impl ConnectionStats {
             .unwrap_or_default()
             .as_millis() as u64;
 
-        let age_ms = now_ms - self.last_activity;
+        let age_ms = now_ms.saturating_sub(self.last_activity);
         let age_factor = if age_ms < 10000 {
             1.0
         } else if age_ms < 30000 {
@@ -713,6 +718,89 @@ mod tests {
             "Good connection should have high quality score"
         );
         assert!(stats.is_healthy(), "Good connection should be healthy");
+    }
+
+    /// #462: both scoring functions subtract two wall-clock readings. A
+    /// backwards clock step is the case that makes the subtraction negative, and
+    /// on u64 that is a panic in a debug build and a wrapped ~u64::MAX age in a
+    /// release build. Neither may happen: the peer that just spoke reads fresh.
+    #[test]
+    fn a_backwards_clock_step_reads_as_just_active_not_stale_or_a_panic() {
+        let peer_id = identity::Keypair::generate_ed25519().public().to_peer_id();
+        let mut stats = ConnectionStats::new(peer_id);
+        stats.update_state(ConnectionState::Connected);
+        stats.record_successful_connection();
+
+        // `last_activity` is in the future relative to the clock this call reads.
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        stats.last_activity = now_ms.saturating_add(60_000);
+
+        // Saturated to zero: fresh, so the age band is the top one rather than
+        // the stale one a wrapped subtraction would produce.
+        let score = stats.quality_score();
+        assert!(
+            score >= 0.8,
+            "a peer whose timestamp is ahead of the clock must score fresh, got {score}"
+        );
+        assert!(
+            stats.is_healthy(),
+            "a peer whose timestamp is ahead of the clock must not read as stale"
+        );
+    }
+
+    /// The three inputs to `quality_score` in isolation: a connection with no
+    /// attempts is scored as unproven-but-not-failed (rate 1.0 by the code's
+    /// choice), a stale one loses its recency weight, and the result never leaves
+    /// 0.0-1.0 whatever the counters say.
+    #[test]
+    fn quality_score_bands_and_clamp_are_pinned() {
+        let peer_id = identity::Keypair::generate_ed25519().public().to_peer_id();
+
+        let fresh = ConnectionStats::new(peer_id);
+        let fresh_score = fresh.quality_score();
+        assert!((0.0..=1.0).contains(&fresh_score));
+        // No attempts, no messages: success rates default to 1.0 and the fresh
+        // age band is 1.0, so the weighted sum is 1.0.
+        assert!((fresh_score - 1.0).abs() < 1e-9, "got {fresh_score}");
+
+        let mut stale = ConnectionStats::new(peer_id);
+        stale.record_connection_attempt();
+        stale.record_successful_connection();
+        stale.record_message_success(10, 1);
+        stale.last_activity = 0;
+        let stale_score = stale.quality_score();
+        assert!((0.0..=1.0).contains(&stale_score));
+        // Connection success 1.0 * 0.4 + message success 1.0 * 0.4 + oldest age
+        // band 0.2 * 0.2 = 0.84: the recency weight is the only thing lost.
+        assert!((stale_score - 0.84).abs() < 1e-9, "got {stale_score}");
+
+        let mut all_failed = ConnectionStats::new(peer_id);
+        all_failed.record_connection_attempt();
+        all_failed.record_connection_failure();
+        all_failed.record_message_failure();
+        all_failed.last_activity = 0;
+        let low = all_failed.quality_score();
+        assert!((0.0..=1.0).contains(&low));
+        assert!((low - 0.04).abs() < 1e-9, "got {low}");
+    }
+
+    #[test]
+    fn health_requires_a_live_connected_path_not_merely_low_failures() {
+        let peer_id = identity::Keypair::generate_ed25519().public().to_peer_id();
+
+        // Fresh and never failed, but never connected either: not healthy.
+        let idle = ConnectionStats::new(peer_id);
+        assert!(!idle.is_healthy());
+
+        // Connected and successful, but silent for longer than the 30 s window.
+        let mut silent = ConnectionStats::new(peer_id);
+        silent.update_state(ConnectionState::Connected);
+        silent.record_successful_connection();
+        silent.last_activity = 0;
+        assert!(!silent.is_healthy());
     }
 
     #[test]
