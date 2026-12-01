@@ -122,8 +122,17 @@ def elf_program_headers(data):
     return headers
 
 
-def relro_alignment_problems(headers, page=PAGE_16K):
-    """Return human-readable 16 KB page problems, empty when compliant."""
+def relro_alignment_problems(headers, page=PAGE_16K, require_relro_align=False):
+    """Return human-readable 16 KB page problems, empty when compliant.
+
+    PT_GNU_RELRO's own p_align is deliberately NOT a failure by default. lld is
+    free to emit any p_align for that segment (0x1 is common) and the device
+    check reads the segment's start and end, not its alignment field, so failing
+    on it would reject correctly aligned binaries. It is still surfaced, and
+    --strict-all promotes it to a failure, for a build that wants the belt and
+    braces. LOAD p_align remains a failure: that is the documented 16 KB
+    requirement for the loadable segments themselves.
+    """
     problems = []
     loads = [h for h in headers if h["type"] == PT_LOAD]
     if not loads:
@@ -147,7 +156,7 @@ def relro_alignment_problems(headers, page=PAGE_16K):
             problems.append(
                 "PT_GNU_RELRO end 0x{0:x} is not a multiple of 0x{1:x}".format(end, page)
             )
-        if header["align"] < page:
+        if require_relro_align and header["align"] < page:
             problems.append(
                 "PT_GNU_RELRO p_align 0x{0:x} < 0x{1:x}".format(header["align"], page)
             )
@@ -171,10 +180,26 @@ def check_relro(apk_path, abi=RELRO_ABI, strict_all=False):
         for name in names:
             is_core = name.endswith("/" + CORE_LIB)
             try:
-                problems = relro_alignment_problems(elf_program_headers(zf.read(name)))
+                headers = elf_program_headers(zf.read(name))
             except ValueError as exc:
+                headers = None
                 problems = ["unreadable ELF ({0})".format(exc)]
             label = os.path.basename(name)
+            if headers is not None:
+                problems = relro_alignment_problems(
+                    headers, require_relro_align=strict_all
+                )
+                # Informational only unless --strict-all: see the docstring.
+                if not strict_all and any(
+                    h["type"] == PT_GNU_RELRO and h["align"] < PAGE_16K
+                    for h in headers
+                ):
+                    print(
+                        "[INFO] {0}: PT_GNU_RELRO p_align below 0x{1:x} "
+                        "(allowed by lld; not read by the device check)".format(
+                            label, PAGE_16K
+                        )
+                    )
             if not problems:
                 print("[OK] {0}: 16 KB aligned".format(label))
                 continue
