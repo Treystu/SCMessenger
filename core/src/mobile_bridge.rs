@@ -1124,7 +1124,15 @@ impl MeshService {
                                                                 // #459: the next hop arrives in an inbound message, so a short
                                                                 // hex value must be refused rather than sliced - `[..32]`
                                                                 // panicked on anything under 32 bytes and any peer could send it.
-                                                                if let Some(next_hop_key) = crate::identity::keys::ed25519_public_key_from_hex(&next_hop_hex) {
+                                                                let next_hop_key =
+                                                                    crate::identity::keys::ed25519_public_key_from_hex(&next_hop_hex);
+                                                                if next_hop_key.is_none() {
+                                                                    eprintln!(
+                                                                        "[IronCore] [RELAY] dropping onion packet: next hop is not a 32-byte key ({})",
+                                                                        next_hop_hex
+                                                                    );
+                                                                }
+                                                                if let Some(next_hop_key) = next_hop_key {
                                                                     if let Ok(libp2p_pk) = libp2p::identity::ed25519::PublicKey::try_from_bytes(&next_hop_key) {
                                                                         let next_peer_id = libp2p::PeerId::from_public_key(&libp2p::identity::PublicKey::from(libp2p_pk));
 

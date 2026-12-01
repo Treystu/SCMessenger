@@ -542,6 +542,35 @@ enum DiscoveryAction {
 }
 
 /// Current Unix timestamp in seconds.
+/// Map a peer-supplied onion next hop to a libp2p [`PeerId`].
+///
+/// The field is Ed25519 public-key hex, so the peer id must come from the PUBLIC
+/// key. The earlier code passed those bytes to `ed25519::Keypair::try_from_bytes`,
+/// which expects a SECRET key: it minted an unrelated keypair whose peer id the
+/// real next hop does not own, so onion packets were forwarded to a peer that
+/// cannot exist. Both CLI forwarders now share this one derivation (#459 review),
+/// and a refused value is logged rather than dropped silently.
+fn next_hop_peer_id(next_hop_hex: &str) -> Option<PeerId> {
+    let Some(key) = scmessenger_core::identity::keys::ed25519_public_key_from_hex(next_hop_hex) else {
+        tracing::warn!(
+            next_hop = %next_hop_hex,
+            "dropping onion relay packet: next hop is not a 32-byte Ed25519 key"
+        );
+        return None;
+    };
+    match libp2p::identity::ed25519::PublicKey::try_from_bytes(&key) {
+        Ok(public_key) => Some(PeerId::from_public_key(&public_key.into())),
+        Err(e) => {
+            tracing::warn!(
+                next_hop = %next_hop_hex,
+                error = %e,
+                "dropping onion relay packet: next hop is not a valid Ed25519 point"
+            );
+            None
+        }
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3405,21 +3434,14 @@ async fn cmd_start(
                                             // #459: the next hop is peer-supplied, so it is checked
                                             // before use - the old `[..32]` slice panicked on a short
                                             // value and any peer could send one.
-                                            if let Some(next_hop_key) =
-                                                scmessenger_core::identity::keys::ed25519_public_key_from_hex(&next_hop_hex)
-                                            {
-                                                // Convert Ed25519 PK to libp2p PeerId
-                                                if let Ok(keypair) = libp2p::identity::ed25519::Keypair::try_from_bytes(&mut next_hop_key.to_vec()) {
-                                                    let next_peer_id = libp2p::PeerId::from_public_key(&keypair.public().into());
-
-                                                    tracing::info!("Relaying onion packet from {} to next hop {}", peer_id, next_peer_id);
-                                                    let swarm_clone = swarm_handle.clone();
-                                                    tokio::spawn(async move {
-                                                        if let Err(e) = swarm_clone.send_message(next_peer_id, payload, None, None).await {
-                                                            tracing::warn!("Failed to relay onion packet to {}: {}", next_peer_id, e);
-                                                        }
-                                                    });
-                                                }
+                                            if let Some(next_peer_id) = next_hop_peer_id(&next_hop_hex) {
+                                                tracing::info!("Relaying onion packet from {} to next hop {}", peer_id, next_peer_id);
+                                                let swarm_clone = swarm_handle.clone();
+                                                tokio::spawn(async move {
+                                                    if let Err(e) = swarm_clone.send_message(next_peer_id, payload, None, None).await {
+                                                        tracing::warn!("Failed to relay onion packet to {}: {}", next_peer_id, e);
+                                                    }
+                                                });
                                             }
                                         }
                                         MessageType::Text => {
@@ -4764,19 +4786,14 @@ async fn cmd_relay(
                                     let next_hop_hex = msg.recipient_id.clone();
                                     let payload = msg.payload.clone();
 
-                                    // #459: checked before use, same rule as the chat loop above.
-                                    if let Some(next_hop_key) =
-                                        scmessenger_core::identity::keys::ed25519_public_key_from_hex(&next_hop_hex)
-                                    {
-                                        if let Ok(libp2p_kp) = libp2p::identity::ed25519::Keypair::try_from_bytes(&mut next_hop_key.to_vec()) {
-                                            let next_peer_id = libp2p::PeerId::from_public_key(&libp2p::identity::PublicKey::from(libp2p_kp.public()));
-
-                                            tracing::info!("Cloud node: forwarding onion packet to {}", next_peer_id);
-                                            let swarm_clone = swarm_handle.clone();
-                                            tokio::spawn(async move {
-                                                let _ = swarm_clone.send_message(next_peer_id, payload, None, None).await;
-                                            });
-                                        }
+                                    // #459: checked before use, same rule and the same
+                                    // public-key derivation as the chat loop above.
+                                    if let Some(next_peer_id) = next_hop_peer_id(&next_hop_hex) {
+                                        tracing::info!("Cloud node: forwarding onion packet to {}", next_peer_id);
+                                        let swarm_clone = swarm_handle.clone();
+                                        tokio::spawn(async move {
+                                            let _ = swarm_clone.send_message(next_peer_id, payload, None, None).await;
+                                        });
                                     }
                                 }
                                 MessageType::Text => {
