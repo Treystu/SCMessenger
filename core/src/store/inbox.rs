@@ -93,12 +93,30 @@ impl SeenIdIndex {
         if self.seen.contains_key(&hash) {
             return false;
         }
+        if self.next_seq == u64::MAX {
+            // A saturated counter would give every later id the same sequence,
+            // and one eviction would then drop all of them (#463 review).
+            self.renumber();
+        }
         self.seen.insert(hash, self.next_seq);
-        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq += 1;
         while self.seen.len() > MAX_SEEN_IDS {
             self.evict_oldest();
         }
         true
+    }
+
+    /// Rewrite sequences densely in age order. Only relative order matters, so
+    /// after this the counter has `seen.len()` headroom again and nothing about
+    /// which id is oldest has changed.
+    fn renumber(&mut self) {
+        let mut entries: Vec<([u8; 32], u64)> = self.seen.iter().map(|(k, v)| (*k, *v)).collect();
+        entries.sort_by_key(|(_, seq)| *seq);
+        self.seen.clear();
+        for (seq, (hash, _)) in entries.into_iter().enumerate() {
+            self.seen.insert(hash, seq as u64);
+        }
+        self.next_seq = self.seen.len() as u64;
     }
 
     /// Drop every entry at the smallest sequence (normally exactly one). One
@@ -479,6 +497,62 @@ mod tests {
         assert_eq!(index.seen.len(), 2);
         assert_eq!(index.next_seq, 2);
         assert!(index.seen[&[2u8; 32]] > index.seen[&[1u8; 32]]);
+    }
+
+    /// Round 3 condition: a saturated counter must not make many ids share
+    /// `u64::MAX`, which would make one eviction drop them all.
+    #[test]
+    fn seen_index_renumbers_when_the_counter_saturates() {
+        let mut index = SeenIdIndex::from_legacy(vec![[1u8; 32], [2u8; 32]]);
+        index.next_seq = u64::MAX;
+        assert!(index.insert([3u8; 32]));
+        assert!(index.contains(&[1u8; 32]));
+        assert!(index.contains(&[2u8; 32]));
+        assert!(index.contains(&[3u8; 32]));
+        assert_eq!(index.next_seq, 3);
+        // Age order survives the renumber: 1 is still the oldest.
+        assert_eq!(index.evict_oldest(), Some(0));
+        assert!(!index.contains(&[1u8; 32]));
+    }
+
+    /// Round 3 condition: a damaged index must not make `receive` and
+    /// `is_duplicate` disagree. With the legacy set present both still see the
+    /// history; with nothing readable both see an empty one.
+    #[test]
+    fn damaged_index_keeps_receive_and_is_duplicate_in_agreement() {
+        use crate::store::backend::MemoryStorage;
+
+        let msg_id = *blake3::hash(b"msg-1").as_bytes();
+
+        // The legacy set knows msg-1; the index value is unreadable garbage.
+        let backend = Arc::new(MemoryStorage::new());
+        let legacy: FxHashSet<[u8; 32]> = [msg_id].into_iter().collect();
+        backend
+            .put(SEEN_IDS_KEY, &bincode::serialize(&legacy).unwrap())
+            .unwrap();
+        backend.put(SEEN_INDEX_KEY, b"not bincode").unwrap();
+
+        let mut inbox = Inbox::persistent(backend.clone());
+        assert!(
+            inbox.is_duplicate("msg-1"),
+            "legacy history must survive a damaged index"
+        );
+        assert!(
+            !inbox.receive(make_received("msg-1", "alice", "hi")),
+            "receive must agree with is_duplicate"
+        );
+
+        // The adoption wrote a readable index, so a fresh inbox on the same
+        // backend reads the same history - and the two still agree.
+        let mut reopened = Inbox::persistent(backend);
+        assert!(reopened.is_duplicate("msg-1"));
+        assert!(!reopened.receive(make_received("msg-1", "alice", "hi")));
+
+        // Nothing readable at all: both agree the history is empty.
+        let mut fresh = Inbox::persistent(Arc::new(MemoryStorage::new()));
+        assert!(!fresh.is_duplicate("msg-1"));
+        assert!(fresh.receive(make_received("msg-1", "alice", "hi")));
+        assert!(fresh.is_duplicate("msg-1"));
     }
 
     /// The map never passes the bound the memory backend uses, and the ids that
