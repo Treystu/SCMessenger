@@ -389,6 +389,14 @@ fn parse_proxy_spec(raw: &str) -> std::result::Result<ProxySpec, String> {
     if trimmed.is_empty() {
         return Err("empty value".to_string());
     }
+    // The value is interpolated into a request head, so a control character
+    // would be header injection rather than a bad address.
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || c == '\t')
+    {
+        return Err("control characters in proxy value".to_string());
+    }
     let (scheme, rest) = match trimmed.split_once("://") {
         Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
         None => ("http".to_string(), trimmed),
@@ -698,6 +706,10 @@ mod tests {
             "http://user@proxy.corp:3128",
             "http://:3128",
             "http://proxy.corp:notaport",
+            // A newline here would end the CONNECT request line early and let
+            // the remainder become headers of the attacker's choosing.
+            "http://proxy.corp:3128\r\nX-Injected: 1",
+            "http://user:pa\r\nss@proxy.corp:3128",
             "   ",
         ] {
             assert!(parse_proxy_spec(raw).is_err(), "accepted {raw}");
