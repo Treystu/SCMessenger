@@ -2626,8 +2626,15 @@ fn extract_peer_id_bytes(bytes: &[u8]) -> [u8; 32] {
     if bytes.len() >= 32 {
         result.copy_from_slice(&bytes[bytes.len() - 32..]);
     } else {
-        // Fallback: copy whatever we have
-        result.copy_from_slice(bytes);
+        // #555 item 2: the old "copy whatever we have" fallback panicked, because
+        // `copy_from_slice` requires equal lengths and the destination is [u8; 32].
+        // No PeerId multihash is that short today (identity = 38 bytes, sha256 = 34),
+        // so the panic was latent - but it sits in the swarm's message path, and a
+        // panic there is not an acceptable failure mode for an id we did not build.
+        // Zero-pad the tail instead: the result is still not a real peer's key, so it
+        // cannot be mistaken for one, and the callers that write routing state reject
+        // the all-zero id (iron_core::apply_routing_*), so a short id writes nothing.
+        result[32 - bytes.len()..].copy_from_slice(bytes);
     }
     result
 }
@@ -11508,6 +11515,19 @@ use libp2p::{gossipsub, request_response};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #[test]
+    fn short_peer_id_bytes_do_not_panic() {
+        // #555 item 2: this panicked before the fix (destination [u8; 32], source 3).
+        let short = super::extract_peer_id_bytes(&[1u8, 2, 3]);
+        assert_eq!(&short[29..], &[1u8, 2, 3]);
+        assert_eq!(&short[..29], &[0u8; 29]);
+        // A 32-byte and a longer input keep the old last-32-bytes behaviour.
+        let exact = super::extract_peer_id_bytes(&[7u8; 32]);
+        assert_eq!(exact, [7u8; 32]);
+        let long = super::extract_peer_id_bytes(&[9u8; 40]);
+        assert_eq!(long, [9u8; 32]);
+    }
+
     fn core_with_engine() -> Arc<crate::IronCore> {
         let core = Arc::new(crate::IronCore::new());
         *core.routing_engine_handle().write() =

@@ -468,6 +468,17 @@ impl LocalCell {
             })
             .collect();
         Self::sort_by_reliability(&mut peers);
+        // #555: an 8-byte hint can be made to collide (about 2^32 birthday tries),
+        // and until now the only thing that ordered holders was the reliability
+        // score - so a peer that ANNOUNCED someone else's hint could outrank the
+        // peer whose own key derives it. The deriving holder is authenticated by
+        // the hint itself; every other holder holds it on an announcement. Stable
+        // sort, so reliability still orders within each group.
+        peers.sort_by_key(|peer| {
+            std::cmp::Reverse(
+                *hint == crate::identity::keys::routing_hint_from_public_key(&peer.peer_id),
+            )
+        });
         peers
     }
 
@@ -669,6 +680,38 @@ mod tests {
         assert_eq!(announced, cell.announced_total);
         let listed: usize = cell.peers.values().map(|p| p.reachable_hints.len()).sum();
         assert_eq!(listed, cell.indexed_hint_count());
+    }
+
+    #[test]
+    fn hint_owner_outranks_an_announced_collision() {
+        // #555: an announced hint can collide with a real peer's derived hint. The
+        // deriving holder is the authenticated one and must come first, whatever the
+        // reliability scores say - before this, reliability was the only ordering.
+        let mut cell = LocalCell::new(make_peer_id(250));
+        let owner = make_peer_id(7);
+        let collider = make_peer_id(8);
+        cell.peer_seen(owner, TransportType::TCP);
+        cell.peer_seen(collider, TransportType::TCP);
+        let contended = crate::identity::keys::routing_hint_from_public_key(&owner);
+
+        cell.update_peer_hints(&collider, vec![contended]);
+        if let Some(peer) = cell.peers.get_mut(&collider) {
+            peer.reliability_score = 1.0;
+        }
+        if let Some(peer) = cell.peers.get_mut(&owner) {
+            peer.reliability_score = 0.0;
+        }
+
+        let holders: Vec<PeerId> = cell
+            .peers_for_hint(&contended)
+            .iter()
+            .map(|peer| peer.peer_id)
+            .collect();
+        assert_eq!(holders.len(), 2, "both holders stay selectable");
+        assert_eq!(
+            holders[0], owner,
+            "the authenticated owner of the hint must rank first"
+        );
     }
 
     #[test]
