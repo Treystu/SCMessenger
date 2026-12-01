@@ -179,7 +179,7 @@ jobs:
       # job 140585171563, runner oci-a1-phx-1, 4m35s of build before the
       # failure). Same provisioning the Android Debug APK job uses below.
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
       - name: Install Android SDK components
@@ -247,7 +247,7 @@ jobs:
           ndk-version: r26b
       - name: Set up Android SDK
         if: steps.platform.outputs.android_relevant == 'true'
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools'
       - name: Install Android SDK components
