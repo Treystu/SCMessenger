@@ -103,7 +103,16 @@ pub fn annotate_peer_hints(peer_id: PeerId, hints: &[String]) {
             let mut last_any: Option<libp2p::PeerId> = None;
             for protocol in addr.iter() {
                 match protocol {
-                    libp2p::multiaddr::Protocol::P2pCircuit => after_circuit = true,
+                    libp2p::multiaddr::Protocol::P2pCircuit => {
+                        // A nested circuit (`/p2p/R1/p2p-circuit/p2p/R2/p2p-circuit`)
+                        // starts a new leg: an identity seen before this marker is
+                        // an intermediate relay for the leg that just ended, not a
+                        // target of the address. Reset, or R2 above would be
+                        // judged as this peer's target and a reachable nested
+                        // route would be quarantined (review of 92b5a6a56).
+                        after_circuit = true;
+                        terminal_after_circuit = None;
+                    }
                     libp2p::multiaddr::Protocol::P2p(advertised) => {
                         last_any = Some(advertised);
                         if after_circuit {
@@ -301,6 +310,31 @@ mod tests {
         annotate_peer_hints(peer, &[bare_circuit]);
         let bare_path: Multiaddr = "/ip4/10.9.9.31/tcp/4001/p2p-circuit".parse().unwrap();
         assert!(!hint_identity_mismatch(peer, &bare_path));
+
+        // A nested circuit starts a new leg: the identity before the second
+        // marker is that leg's relay, not a target. Judging it would quarantine a
+        // reachable nested route (review of 92b5a6a56).
+        let relay2 = pid();
+        let nested = format!(
+            "/ip4/10.9.9.32/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{relay2}/p2p-circuit"
+        );
+        annotate_peer_hints(peer, &[nested]);
+        let nested_path: Multiaddr = "/ip4/10.9.9.32/tcp/4001/p2p-circuit/p2p-circuit"
+            .parse()
+            .unwrap();
+        assert!(!hint_identity_mismatch(peer, &nested_path));
+
+        // But a nested circuit that DOES end in another peer's identity is still
+        // this peer's business: the terminal identity after the last marker is a
+        // target.
+        let nested_wrong = format!(
+            "/ip4/10.9.9.33/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{relay2}/p2p-circuit/p2p/{other}"
+        );
+        annotate_peer_hints(peer, &[nested_wrong]);
+        let nested_wrong_path: Multiaddr = "/ip4/10.9.9.33/tcp/4001/p2p-circuit/p2p-circuit"
+            .parse()
+            .unwrap();
+        assert!(hint_identity_mismatch(peer, &nested_wrong_path));
     }
 
     #[test]
