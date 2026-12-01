@@ -88,18 +88,32 @@ pub fn annotate_peer_hints(peer_id: PeerId, hints: &[String]) {
         // reachable as the advertised identity is a separate question, and this
         // function's job is evidence, not policy. It only stops the pair from
         // being re-dialed as an impossible one.
-        let advertises_other = addr.iter().find_map(|p| match p {
-            libp2p::multiaddr::Protocol::P2p(advertised) => Some(advertised),
-            _ => None,
-        });
-        if let Some(advertised) = advertises_other {
-            if advertised != peer_id && !identity_mismatched_addrs.contains(&stripped) {
-                tracing::debug!(
-                    "[HINT-STORE] hint for {} advertises a different identity ({}); recorded for structural quarantine",
-                    peer_id,
-                    advertised
-                );
-                identity_mismatched_addrs.push(stripped.clone());
+        // Relay-mediated addresses are exempt: in
+        // `/ip4/<relay>/tcp/<port>/p2p/<relay>/p2p-circuit/p2p/<target>` the
+        // intermediate identity is the relay's, and it is SUPPOSED to differ from
+        // the peer being dialed. Only a non-circuit address whose TERMINAL
+        // identity names someone else is structurally impossible (review of the
+        // first head, 93c14bfac).
+        let is_relay_mediated = addr
+            .iter()
+            .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
+        if !is_relay_mediated {
+            let advertises_other = addr
+                .iter()
+                .filter_map(|p| match p {
+                    libp2p::multiaddr::Protocol::P2p(advertised) => Some(advertised),
+                    _ => None,
+                })
+                .last();
+            if let Some(advertised) = advertises_other {
+                if advertised != peer_id && !identity_mismatched_addrs.contains(&stripped) {
+                    tracing::debug!(
+                        "[HINT-STORE] hint for {} advertises a different identity ({}); recorded for structural quarantine",
+                        peer_id,
+                        advertised
+                    );
+                    identity_mismatched_addrs.push(stripped.clone());
+                }
             }
         }
         if !addrs.contains(&stripped) {
@@ -226,6 +240,29 @@ mod tests {
             format!("/ip4/10.9.9.9/tcp/4001/p2p/{}", peer).parse().unwrap();
         annotate_peer_hints(peer, &[matching.to_string()]);
         assert!(!hint_identity_mismatch(peer, &stripped));
+    }
+
+    #[test]
+    fn relay_mediated_and_terminal_identity_hints_are_not_mismatches() {
+        let peer = pid();
+        let relay = pid();
+
+        // A relay circuit address names the RELAY in an intermediate /p2p/ and the
+        // peer at the end. That is the normal shape and must never be quarantined
+        // as an identity conflict.
+        let circuit = format!("/ip4/10.9.9.20/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{peer}");
+        annotate_peer_hints(peer, &[circuit]);
+        for candidate in peer_hint_dial_candidates(peer) {
+            assert!(!hint_identity_mismatch(peer, &candidate), "{candidate}");
+        }
+
+        // A non-circuit address is judged by its TERMINAL identity, not the first
+        // /p2p/ it happens to contain.
+        let layered = format!("/ip4/10.9.9.21/tcp/4001/p2p/{relay}/p2p/{peer}");
+        annotate_peer_hints(peer, &[layered]);
+        for candidate in peer_hint_dial_candidates(peer) {
+            assert!(!hint_identity_mismatch(peer, &candidate), "{candidate}");
+        }
     }
 
     #[test]
