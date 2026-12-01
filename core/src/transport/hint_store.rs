@@ -28,6 +28,13 @@ pub const HINT_TTL_SECS: u64 = 24 * 60 * 60;
 #[derive(Debug, Clone)]
 struct PeerHintEntry {
     addrs: Vec<Multiaddr>,
+    /// Addresses this peer's envelope listed WITH a `/p2p/<id>` that names a
+    /// different identity, stored stripped so they can be matched against dial
+    /// candidates. #791: the id is removed by `transport_only` before the dial
+    /// path sees the address, so without this the pre-dial structural check can
+    /// never detect the conflict and the same impossible pair is re-dialed until
+    /// the backoff ladder gives up.
+    identity_mismatched_addrs: Vec<Multiaddr>,
     updated_unix: u64,
 }
 
@@ -60,6 +67,7 @@ fn transport_only(addr: &Multiaddr) -> Multiaddr {
 /// previous set wholesale — stale addresses never outlive a fresher envelope.
 pub fn annotate_peer_hints(peer_id: PeerId, hints: &[String]) {
     let mut addrs: Vec<Multiaddr> = Vec::with_capacity(hints.len());
+    let mut identity_mismatched_addrs: Vec<Multiaddr> = Vec::new();
     for hint in hints {
         let trimmed = hint.trim();
         if trimmed.is_empty() {
@@ -75,6 +83,25 @@ pub fn annotate_peer_hints(peer_id: PeerId, hints: &[String]) {
         if !is_dialable_multiaddr_parsed(&stripped, NetworkMode::Local, DnsPolicy::Reject) {
             continue;
         }
+        // #791: record the identity conflict while the `/p2p/<id>` is still
+        // visible. The address is still stored as a candidate: whether it is
+        // reachable as the advertised identity is a separate question, and this
+        // function's job is evidence, not policy. It only stops the pair from
+        // being re-dialed as an impossible one.
+        let advertises_other = addr.iter().find_map(|p| match p {
+            libp2p::multiaddr::Protocol::P2p(advertised) => Some(advertised),
+            _ => None,
+        });
+        if let Some(advertised) = advertises_other {
+            if advertised != peer_id && !identity_mismatched_addrs.contains(&stripped) {
+                tracing::debug!(
+                    "[HINT-STORE] hint for {} advertises a different identity ({}); recorded for structural quarantine",
+                    peer_id,
+                    advertised
+                );
+                identity_mismatched_addrs.push(stripped.clone());
+            }
+        }
         if !addrs.contains(&stripped) {
             addrs.push(stripped);
         }
@@ -82,16 +109,34 @@ pub fn annotate_peer_hints(peer_id: PeerId, hints: &[String]) {
             break;
         }
     }
-    if addrs.is_empty() {
+    if addrs.is_empty() && identity_mismatched_addrs.is_empty() {
         return;
     }
     hint_entries().write().insert(
         peer_id,
         PeerHintEntry {
             addrs,
+            identity_mismatched_addrs,
             updated_unix: now_unix(),
         },
     );
+}
+
+/// Whether this exact address was announced for `peer_id` while advertising a
+/// DIFFERENT peer identity (#791).
+///
+/// The dial path strips `/p2p/` before it can inspect the address, so this is the
+/// only place the conflict is still known. Callers should treat a `true` here as
+/// a structurally impossible pair rather than a dial candidate.
+pub fn hint_identity_mismatch(peer_id: PeerId, addr: &Multiaddr) -> bool {
+    let now = now_unix();
+    let entries = hint_entries().read();
+    match entries.get(&peer_id) {
+        Some(entry) if now.saturating_sub(entry.updated_unix) <= HINT_TTL_SECS => {
+            entry.identity_mismatched_addrs.contains(addr)
+        }
+        _ => false,
+    }
 }
 
 /// Fresh, dialable envelope-sourced candidates for a peer, newest first.
@@ -158,6 +203,29 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2p(_))));
         }
+    }
+
+    #[test]
+    fn hint_advertising_another_identity_is_recorded_as_mismatched() {
+        let peer = pid();
+        let other = pid();
+        let stripped: Multiaddr = "/ip4/10.9.9.9/tcp/4001".parse().unwrap();
+        let mismatched: Multiaddr =
+            format!("/ip4/10.9.9.9/tcp/4001/p2p/{}", other).parse().unwrap();
+        annotate_peer_hints(peer, &[mismatched.to_string()]);
+
+        // Evidence, not policy: the address is still a candidate, but the pair is
+        // recorded as structurally impossible so the dial path can quarantine it
+        // (#791).
+        assert!(peer_hint_dial_candidates(peer).contains(&stripped));
+        assert!(hint_identity_mismatch(peer, &stripped));
+
+        // The same address announced with THIS peer's id is not a mismatch, and a
+        // fresh envelope replaces the old evidence.
+        let matching: Multiaddr =
+            format!("/ip4/10.9.9.9/tcp/4001/p2p/{}", peer).parse().unwrap();
+        annotate_peer_hints(peer, &[matching.to_string()]);
+        assert!(!hint_identity_mismatch(peer, &stripped));
     }
 
     #[test]

@@ -3036,6 +3036,21 @@ fn try_envelope_hint_dial(
             );
             continue;
         }
+        // #791: the check above only sees an address AFTER the hint store
+        // stripped its `/p2p/<id>`, so it succeeds for every envelope hint and
+        // the structural-quarantine store stayed empty in production. The store
+        // now records the conflict while the id is still visible; consume that
+        // evidence here, where it belongs, so an address that answers as a
+        // different peer stops being re-dialed at full cost.
+        if crate::transport::hint_store::hint_identity_mismatch(peer_id, &addr) {
+            dial_policy_manager.quarantine_structural_mismatch(&peer_key, &addr_key);
+            tracing::debug!(
+                "[HINT-DIAL] Recorded identity-mismatched pair {} for {}",
+                addr_key,
+                peer_id
+            );
+            continue;
+        }
         candidates.push(addr);
     }
     if candidates.is_empty() {
