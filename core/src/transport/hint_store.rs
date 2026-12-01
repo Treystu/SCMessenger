@@ -88,32 +88,45 @@ pub fn annotate_peer_hints(peer_id: PeerId, hints: &[String]) {
         // reachable as the advertised identity is a separate question, and this
         // function's job is evidence, not policy. It only stops the pair from
         // being re-dialed as an impossible one.
-        // Relay-mediated addresses are exempt: in
+        // Relay-mediated addresses are judged on the identity AFTER the circuit
+        // marker, not exempted wholesale: in
         // `/ip4/<relay>/tcp/<port>/p2p/<relay>/p2p-circuit/p2p/<target>` the
-        // intermediate identity is the relay's, and it is SUPPOSED to differ from
-        // the peer being dialed. Only a non-circuit address whose TERMINAL
-        // identity names someone else is structurally impossible (review of the
-        // first head, 93c14bfac).
-        let is_relay_mediated = addr
-            .iter()
-            .any(|p| matches!(p, libp2p::multiaddr::Protocol::P2pCircuit));
-        if !is_relay_mediated {
-            let advertises_other = addr
-                .iter()
-                .filter_map(|p| match p {
-                    libp2p::multiaddr::Protocol::P2p(advertised) => Some(advertised),
-                    _ => None,
-                })
-                .last();
-            if let Some(advertised) = advertises_other {
-                if advertised != peer_id && !identity_mismatched_addrs.contains(&stripped) {
-                    tracing::debug!(
-                        "[HINT-STORE] hint for {} advertises a different identity ({}); recorded for structural quarantine",
-                        peer_id,
-                        advertised
-                    );
-                    identity_mismatched_addrs.push(stripped.clone());
+        // identity before the marker is the relay's and is SUPPOSED to differ from
+        // the peer being dialed, but the identity after it is the target and must be
+        // this peer. Treating the whole class as unjudgeable (review of the first
+        // head, 93c14bfac) left a circuit hint whose target names someone else
+        // re-dialed at full cost - the same defect one component deeper. Only an
+        // address with no identity at all after the marker cannot be judged.
+        let advertised = {
+            let mut after_circuit = false;
+            let mut terminal_after_circuit: Option<libp2p::PeerId> = None;
+            let mut last_any: Option<libp2p::PeerId> = None;
+            for protocol in addr.iter() {
+                match protocol {
+                    libp2p::multiaddr::Protocol::P2pCircuit => after_circuit = true,
+                    libp2p::multiaddr::Protocol::P2p(advertised) => {
+                        last_any = Some(advertised);
+                        if after_circuit {
+                            terminal_after_circuit = Some(advertised);
+                        }
+                    }
+                    _ => {}
                 }
+            }
+            if after_circuit {
+                terminal_after_circuit
+            } else {
+                last_any
+            }
+        };
+        if let Some(advertised) = advertised {
+            if advertised != peer_id && !identity_mismatched_addrs.contains(&stripped) {
+                tracing::debug!(
+                    "[HINT-STORE] hint for {} advertises a different identity ({}); recorded for structural quarantine",
+                    peer_id,
+                    advertised
+                );
+                identity_mismatched_addrs.push(stripped.clone());
             }
         }
         if !addrs.contains(&stripped) {
@@ -263,6 +276,31 @@ mod tests {
         for candidate in peer_hint_dial_candidates(peer) {
             assert!(!hint_identity_mismatch(peer, &candidate), "{candidate}");
         }
+    }
+
+    #[test]
+    fn circuit_hint_whose_target_names_another_peer_is_a_mismatch() {
+        let peer = pid();
+        let relay = pid();
+        let other = pid();
+
+        // #791 remainder: the identity after the circuit marker is the TARGET and
+        // must be this peer. A circuit hint whose target is someone else is exactly
+        // as impossible as a direct hint that names someone else, and used to be
+        // exempted wholesale.
+        let wrong_target =
+            format!("/ip4/10.9.9.30/tcp/4001/p2p/{relay}/p2p-circuit/p2p/{other}");
+        annotate_peer_hints(peer, &[wrong_target]);
+        let relay_path: Multiaddr = "/ip4/10.9.9.30/tcp/4001/p2p-circuit".parse().unwrap();
+        assert!(peer_hint_dial_candidates(peer).contains(&relay_path));
+        assert!(hint_identity_mismatch(peer, &relay_path));
+
+        // With no identity after the marker the address names only the relay, so
+        // there is nothing to judge and it must not be quarantined.
+        let bare_circuit = format!("/ip4/10.9.9.31/tcp/4001/p2p/{relay}/p2p-circuit");
+        annotate_peer_hints(peer, &[bare_circuit]);
+        let bare_path: Multiaddr = "/ip4/10.9.9.31/tcp/4001/p2p-circuit".parse().unwrap();
+        assert!(!hint_identity_mismatch(peer, &bare_path));
     }
 
     #[test]
