@@ -92,8 +92,16 @@ impl WasmStore {
     ) -> Result<bool, StorageError> {
         let data_len = data.len();
 
-        // Check if eviction is needed
-        if self.should_evict(data_len) {
+        // Evict until the new message actually fits (#464). The old code evicted
+        // at most once and then stored anyway, so the byte cap was only approached:
+        // a store holding 900 of 1000 bytes accepted a 200-byte message after one
+        // 10-byte eviction, and every further insert grew it past its own bound.
+        while self.should_evict(data_len) {
+            if self.messages.read().is_empty() {
+                // Nothing left to evict, so this message alone is larger than the
+                // cap. Refuse it instead of silently exceeding the bound.
+                return Err(StorageError::StoreFull);
+            }
             self.evict_if_needed()?;
         }
 
@@ -209,12 +217,17 @@ impl WasmStore {
         let mut access_order = self.access_order.write();
         let mut messages = self.messages.write();
 
-        if let Some(to_remove) = access_order.pop_front() {
-            messages.remove(&to_remove);
-            Ok(())
-        } else {
-            Err(StorageError::StoreFull)
+        // Pop until an id that is actually present comes out. A desynced order
+        // entry (an id another strategy already removed) must not be reported as
+        // a successful eviction, or the caller's "until it fits" loop would spin
+        // without freeing anything (#464). The order shrinks on every pass, so
+        // this terminates.
+        while let Some(to_remove) = access_order.pop_front() {
+            if messages.remove(&to_remove).is_some() {
+                return Ok(());
+            }
         }
+        Err(StorageError::StoreFull)
     }
 
     /// Evict lowest priority message
@@ -381,6 +394,57 @@ mod tests {
         // Adding one more should evict the oldest
         store.insert([12u8; 16], vec![0; 10], 100).unwrap();
         assert_eq!(store.len(), 2);
+    }
+
+    /// #464: the byte cap is enforced, not approached. A message that needs
+    /// several evictions gets them, and the store stays within its bound.
+    #[test]
+    fn insert_evicts_until_the_new_message_fits() {
+        let config = WasmStoreConfig {
+            max_messages: 100,
+            max_total_bytes: 100,
+            eviction_strategy: EvictionStrategy::LRU,
+        };
+        let store = WasmStore::new(config);
+
+        // Ten 10-byte messages fill the cap exactly.
+        for i in 0..10u8 {
+            assert!(store.insert([i; 16], vec![i; 10], 100).unwrap());
+        }
+        assert_eq!(store.total_bytes(), 100);
+
+        // A 50-byte message needs five evictions before it fits.
+        assert!(store.insert([200u8; 16], vec![0; 50], 100).unwrap());
+        assert!(
+            store.total_bytes() <= 100,
+            "byte cap exceeded: {}",
+            store.total_bytes()
+        );
+        assert!(store.contains(&[200u8; 16]));
+        for i in 0..5u8 {
+            assert!(!store.contains(&[i; 16]), "id {i} should have been evicted");
+        }
+        assert!(store.contains(&[5u8; 16]));
+    }
+
+    /// #464: a message larger than the whole cap is refused, and it does not
+    /// displace the entries that already fit.
+    #[test]
+    fn insert_refuses_a_message_larger_than_the_cap() {
+        let config = WasmStoreConfig {
+            max_messages: 10,
+            max_total_bytes: 100,
+            eviction_strategy: EvictionStrategy::LRU,
+        };
+        let store = WasmStore::new(config);
+
+        store.insert([1u8; 16], vec![0; 10], 100).unwrap();
+        let result = store.insert([2u8; 16], vec![0; 200], 100);
+
+        assert!(matches!(result, Err(StorageError::StoreFull)));
+        assert!(!store.contains(&[2u8; 16]));
+        assert!(store.contains(&[1u8; 16]));
+        assert!(store.total_bytes() <= 100);
     }
 
     #[test]
