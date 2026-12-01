@@ -970,8 +970,14 @@ impl AdmissionBehaviour {
             // Known sources are pruned every quantum, not only in episodes.
             self.known_sources
                 .retain(|_, seen| now.saturating_duration_since(*seen) < KNOWN_SOURCE_TTL);
+            // #576 item 2: stale pending entries are reaped every quantum, not only
+            // while a pending cap is in force. In the uncapped state - the normal one -
+            // the reap never ran at all, so an abandoned pending inbound stayed in the
+            // map until its release path fired; an upgrade that never completes has no
+            // such path, so the entry was counted as a live handshake forever and only
+            // a later pressure episode would ever notice.
+            self.write_off_stale_pending(now);
             if self.pending_cap.is_some() {
-                self.write_off_stale_pending(now);
                 if had_episode || self.pressure_events > 0 {
                     self.quiet_quanta = 0;
                 } else {
@@ -1774,6 +1780,32 @@ mod tests {
     fn inbound_pending(b: &mut AdmissionBehaviour, n: usize) -> Result<(), ConnectionDenied> {
         let a = lan(20_000);
         b.handle_pending_inbound_connection(cid(100_000 + n), &a, &a)
+    }
+
+    #[test]
+    fn stale_pending_is_reaped_without_a_pressure_episode() {
+        // #576 item 2: the reap used to sit inside `if self.pending_cap.is_some()`, so
+        // with no cap in force - the normal state - an abandoned pending inbound stayed
+        // in the map until its release path ran. This is the uncapped case.
+        let base = Instant::now();
+        let mut b = AdmissionBehaviour::new().with_sampler(fd_limit_1000);
+        for n in 0..5usize {
+            b.begin_inbound_handshake(cid(70_000 + n), at(base, 0));
+        }
+        assert_eq!(b.pending.len(), 5);
+        assert!(
+            b.pending_cap.is_none(),
+            "this scenario must not build a pending cap"
+        );
+
+        // One quantum past the pending allowance, with no pressure event behind it.
+        b.tick(at(base, 200_000));
+
+        assert!(
+            b.pending.is_empty(),
+            "stale pending entries must be reaped without a cap episode"
+        );
+        assert_eq!(b.pending_inbound, 0);
     }
 
     #[test]
