@@ -130,10 +130,20 @@ if [[ -n "$SWIFT_FILE" ]]; then
                 # declarations the extractor is meant to catch, so a mismatch can
                 # be read against the generated file instead of guessed at (rule
                 # 15: print all of it, express doubt by printing more).
-                echo "---- generated Swift decls naming an Error type:"
-                grep -n -E '^[[:space:]]*(public|open)[[:space:]]+(enum|struct|class|typealias)[[:space:]]+[A-Za-z]*Error' "$SWIFT_FILE" || echo "  (none)"
-                echo "---- generated Swift decls naming any enum (all):"
-                grep -n -E '^[[:space:]]*(public|open)[[:space:]]+(enum|indirect enum)[[:space:]]' "$SWIFT_FILE" || echo "  (none)"
+                # These two greps run over EVERY generated Swift file, not just
+                # the first. Reading only $SWIFT_FILE would print "(none)" when a
+                # declaration sits in a file the generator split it into, which is
+                # the same one-file blindness this change exists to remove.
+                echo "---- generated Swift decls naming an Error type (all files):"
+                _err_decls=$(for _f in "${SWIFT_FILES[@]}"; do
+                    grep -Hn -E '^[[:space:]]*(public|open)[[:space:]]+(enum|struct|class|typealias)[[:space:]]+[A-Za-z]*Error' "$_f" || true
+                done)
+                printf '%s\n' "${_err_decls:-  (none)}"
+                echo "---- generated Swift decls naming any enum (all files):"
+                _enum_decls=$(for _f in "${SWIFT_FILES[@]}"; do
+                    grep -Hn -E '^[[:space:]]*(public|open)[[:space:]]+(enum|indirect enum)[[:space:]]' "$_f" || true
+                done)
+                printf '%s\n' "${_enum_decls:-  (none)}"
                 # The extraction is printed in full so the diff can be read
                 # against the file instead of guessed at (rule 15: prints all).
                 echo "---- extracted Swift surface ($(printf '%s
