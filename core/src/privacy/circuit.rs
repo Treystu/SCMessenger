@@ -141,6 +141,15 @@ pub struct ForwardingPosterior {
     pub alpha: f64,
     /// Failures plus the prior's pseudo-counts.
     pub beta: f64,
+    /// Custody outcomes this node itself attributed to the relay.
+    ///
+    /// Seeded to zero by every prior and incremented only by
+    /// [`FeedbackStore::record_custody_chain`], so it is the one quantity in this
+    /// struct that a relay cannot obtain by being introduced. #776: `has_history`
+    /// used to derive this answer from `alpha + beta`, which the cold-start prior
+    /// alone already satisfied, so every freshly seeded identity --- including a
+    /// minted Sybil --- read as PROVEN.
+    pub attributed: u64,
 }
 
 impl ForwardingPosterior {
@@ -154,6 +163,7 @@ impl ForwardingPosterior {
         Self {
             alpha: 1.0 + 2.0 * s,
             beta: 1.0 + 2.0 * (1.0 - s),
+            attributed: 0,
         }
     }
 
@@ -167,9 +177,13 @@ impl ForwardingPosterior {
         }
     }
 
-    /// Attributed outcomes beyond the two prior pseudo-observations.
-    pub fn observations(&self) -> f64 {
-        (self.alpha + self.beta - 2.0).max(0.0)
+    /// Attributed outcomes this node observed for the relay.
+    ///
+    /// Not derived from `alpha + beta`: the priors are not one mass (cold start
+    /// adds 4, the first-outcome insertion adds 2), so no single subtraction can
+    /// recover the outcome count from the posterior (#776).
+    pub fn observations(&self) -> u64 {
+        self.attributed
     }
 }
 
@@ -210,7 +224,7 @@ impl FeedbackStore {
     pub fn has_history(&self, peer_id: &str) -> bool {
         self.posteriors
             .get(peer_id)
-            .map(|p| p.observations() > 0.0)
+            .map(|p| p.observations() > 0)
             .unwrap_or(false)
     }
 
@@ -229,11 +243,14 @@ impl FeedbackStore {
                 .or_insert(ForwardingPosterior {
                     alpha: 1.0,
                     beta: 1.0,
+                    attributed: 0,
                 });
             if delivered || index < acked_prefix {
                 entry.alpha += 1.0;
+                entry.attributed = entry.attributed.saturating_add(1);
             } else if index == acked_prefix {
                 entry.beta += 1.0;
+                entry.attributed = entry.attributed.saturating_add(1);
             }
         }
     }
@@ -1032,6 +1049,39 @@ mod tests {
         // The best delivery is at depth 1, but it does not span the three
         // segments the pool has proven, so it cannot be used.
         assert_eq!(DepthPolicy::choose(&predictions, 3, &feedback), Some(3));
+    }
+
+    #[test]
+    fn test_cold_start_prior_is_not_proven_history() {
+        let mut store = FeedbackStore::new();
+        store.seed_from_pool(&create_test_peers(3));
+        // #776: seeding gives the relay prior mass, not evidence. A freshly
+        // introduced identity must not count toward the proven-diversity floor,
+        // or a minted Sybil can satisfy it for free.
+        assert!(
+            !store.has_history("peer_0"),
+            "cold-start prior must not read as attributed outcome history"
+        );
+        // The prior still shapes the prediction (this is not a behaviour change to
+        // the posterior mean): only PROVENNESS is now attributable evidence.
+        assert_eq!(store.mean("peer_0"), Some(0.5));
+        // One attributed delivery is what makes it proven.
+        store.record_custody_chain(&["peer_0".to_string()], 0, true);
+        assert!(store.has_history("peer_0"));
+    }
+
+    #[test]
+    fn test_hops_past_the_break_stay_unproven() {
+        let mut store = FeedbackStore::new();
+        let chain = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        // The chain acked through index 0 and broke at index 1: `a` forwarded,
+        // `b` failed, and `c` never carried the envelope, so only the first two
+        // have attributed outcomes. Counting `c` would punish a relay for a
+        // failure upstream of it.
+        store.record_custody_chain(&chain, 1, false);
+        assert!(store.has_history("a"));
+        assert!(store.has_history("b"));
+        assert!(!store.has_history("c"));
     }
 
     #[test]
