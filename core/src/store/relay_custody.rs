@@ -1062,8 +1062,10 @@ impl RelayCustodyStore {
         // A row that cannot be decoded still occupies the store, and without a
         // custody_id it can neither be grouped nor aged. Skipping it made it
         // immortal, so the bounded trail promised above held only for rows that
-        // parse (#460). No reader can decode it either, so the sweep removes it
-        // like any other expired row instead of leaving it to outlive the node.
+        // parse (#460). No reader in this build decodes it either (every reader
+        // deserializes CustodyTransition), so the sweep removes it under the same
+        // bounded-trail trade as any other expired row; a future build that can
+        // read the bytes loses that row with the rest of its window.
         let mut unreadable: Vec<Vec<u8>> = Vec::new();
         for (key, value) in self.backend.scan_prefix(CUSTODY_AUDIT_PREFIX.as_bytes())? {
             let Ok(transition) = bincode::deserialize::<CustodyTransition>(&value) else {
