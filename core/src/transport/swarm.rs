@@ -5988,10 +5988,12 @@ pub async fn start_swarm_with_config(
                                                     {
                                                         let mut guard = routing_engine_handle.write();
                                                         if let Some(ref mut engine) = guard.as_mut() {
-                                                            engine.record_message_activity(&pending.target_peer.to_string());
-                                                            // Update peer reliability score on successful delivery
+                                                            // #490: one routing write path. The shared writer updates the
+                                                            // score AND records delivery activity under the canonical hex id;
+                                                            // recording it here keyed by the display form put this peer in a
+                                                            // second keyspace that nothing reads.
                                                             let peer_bytes = extract_peer_id_bytes(&pending.target_peer.to_bytes());
-                                                            engine.base_engine_mut().local_cell_mut().update_reliability(&peer_bytes, true);
+                                                            crate::iron_core::apply_routing_reliability(engine, &peer_bytes, true);
                                                         }
                                                     }
                                                     tracing::info!("[OK] Message delivered successfully to {} ({}ms)", pending.target_peer, latency_ms);
@@ -6051,9 +6053,9 @@ pub async fn start_swarm_with_config(
                                         {
                                             let mut guard = routing_engine_handle.write();
                                             if let Some(ref mut engine) = guard.as_mut() {
-                                                engine.record_unreachable_peer(&pending.target_peer.to_string());
+                                                // #490: the unreachable record moves into the shared routing writer below.
                                                 let peer_bytes = extract_peer_id_bytes(&pending.target_peer.to_bytes());
-                                                engine.base_engine_mut().local_cell_mut().update_reliability(&peer_bytes, false);
+                                                crate::iron_core::apply_routing_reliability(engine, &peer_bytes, false);
                                             }
                                         }
                                         // DRIFT FALLBACK: the direct route failed (e.g. stale
@@ -7531,7 +7533,7 @@ pub async fn start_swarm_with_config(
                                     {
                                         let mut guard = routing_engine_handle.write();
                                         if let Some(ref mut engine) = guard.as_mut() {
-                                            engine.base_engine_mut().local_cell_mut().mark_as_gateway(&gw_bytes, true);
+                                            crate::iron_core::apply_routing_gateway(engine, &gw_bytes, true);
                                         }
                                     }
 

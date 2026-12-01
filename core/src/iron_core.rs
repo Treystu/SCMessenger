@@ -282,6 +282,55 @@ fn validate_routing_peer_id(caller: &str, raw: &str) -> Option<[u8; 32]> {
     Some(peer_id)
 }
 
+/// Shared routing writes, for call sites that already hold the routing engine (#490).
+///
+/// The swarm's delivery loops hold `routing_engine_handle`, not an IronCore, so they
+/// cannot call the `routing_*` methods; they used to write `local_cell_mut()`
+/// directly, which duplicated this logic and keyed the adaptive-TTL and
+/// negative-cache bookkeeping by the PeerId's display form while `peer_seen` and
+/// every `routing_*` entry point key it by the canonical hex. One implementation,
+/// one key.
+///
+/// The id arrives as `[u8; 32]`, so the length bound and the 32-byte parse are
+/// guaranteed by the type; the all-zero id is still rejected, matching
+/// `validate_routing_peer_id`.
+pub(crate) fn apply_routing_reliability(
+    engine: &mut OptimizedRoutingEngine,
+    peer_id: &[u8; 32],
+    success: bool,
+) {
+    if *peer_id == [0u8; 32] {
+        tracing::warn!("apply_routing_reliability: all-zero peer id rejected");
+        return;
+    }
+    engine
+        .base_engine_mut()
+        .local_cell_mut()
+        .update_reliability(peer_id, success);
+    let key = hex::encode(peer_id);
+    if success {
+        engine.record_message_activity(&key);
+    } else {
+        engine.record_unreachable_peer(&key);
+    }
+}
+
+/// Mark a peer as a gateway through the shared routing write path (#490).
+pub(crate) fn apply_routing_gateway(
+    engine: &mut OptimizedRoutingEngine,
+    peer_id: &[u8; 32],
+    is_gateway: bool,
+) {
+    if *peer_id == [0u8; 32] {
+        tracing::warn!("apply_routing_gateway: all-zero peer id rejected");
+        return;
+    }
+    engine
+        .base_engine_mut()
+        .local_cell_mut()
+        .mark_as_gateway(peer_id, is_gateway);
+}
+
 /// The main entry point for the SCMessenger core.
 /// Wraps all subsystems behind `Arc<RwLock<…>>` for safe concurrent access.
 #[cfg_attr(not(target_arch = "wasm32"), derive(uniffi::Object))]
@@ -3392,10 +3441,7 @@ impl IronCore {
             return;
         };
         if let Some(engine) = self.routing_engine.write().as_mut() {
-            engine
-                .base_engine_mut()
-                .local_cell_mut()
-                .mark_as_gateway(&peer_id, is_gateway);
+            apply_routing_gateway(engine, &peer_id, is_gateway);
         }
     }
 
@@ -3409,16 +3455,7 @@ impl IronCore {
             return;
         };
         if let Some(engine) = self.routing_engine.write().as_mut() {
-            engine
-                .base_engine_mut()
-                .local_cell_mut()
-                .update_reliability(&peer_id, success);
-            let key = hex::encode(peer_id);
-            if success {
-                engine.record_message_activity(&key);
-            } else {
-                engine.record_unreachable_peer(&key);
-            }
+            apply_routing_reliability(engine, &peer_id, success);
         }
     }
 
