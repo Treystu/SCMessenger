@@ -1061,10 +1061,9 @@ impl RelayCustodyStore {
         let mut groups: HashMap<String, (u64, Vec<Vec<u8>>)> = HashMap::new();
         // A row that cannot be decoded still occupies the store, and without a
         // custody_id it can neither be grouped nor aged. Skipping it made it
-        // immortal, so the "bounded trail" contract in the doc comment above held
-        // only for rows that parse (#460). No reader can decode it either, so the
-        // sweep removes it like any other expired row instead of leaving it to
-        // outlive the node.
+        // immortal, so the bounded trail promised above held only for rows that
+        // parse (#460). No reader can decode it either, so the sweep removes it
+        // like any other expired row instead of leaving it to outlive the node.
         let mut unreadable: Vec<Vec<u8>> = Vec::new();
         for (key, value) in self.backend.scan_prefix(CUSTODY_AUDIT_PREFIX.as_bytes())? {
             let Ok(transition) = bincode::deserialize::<CustodyTransition>(&value) else {
