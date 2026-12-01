@@ -55,7 +55,7 @@ jobs:
       - name: Build
         run: cargo dist build --target ${{ matrix.target }} --output-format=json
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           path: target/distrib/
