@@ -66,21 +66,7 @@ pub const MAX_HINTS_PER_SUMMARY: usize = 256;
 /// growth from repeated hostile gossip carrying distinct hint sets).
 pub const MAX_STORED_SUMMARIES: usize = 512;
 
-/// How many distinct sources are remembered per stored summary.
-///
-/// Bounds the corroboration evidence a single entry can accumulate, so a table
-/// of `MAX_STORED_SUMMARIES` entries cannot be turned into an unbounded peer
-/// list by a gossip flood.
-pub const MAX_SUMMARY_SOURCES: usize = 8;
 
-/// Age, by our own clock, after which an entry stops resisting replacement.
-///
-/// Eviction ranks on locally recorded evidence (#493), and an uncorroborated
-/// newcomer would otherwise never displace entries that each have more sources
-/// than it: nothing new could be learned once the table filled. Past this age an
-/// entry yields regardless, so the table keeps learning without letting a fresh
-/// flood evict current knowledge.
-pub const SUMMARY_STALE_AFTER_SECS: u64 = 3600;
 /// Upper bound on any peer-claimed reachable-peer count.
 pub const MAX_CLAIMED_REACHABLE: u32 = 10_000_000;
 /// How far into the future (seconds) a peer-supplied timestamp may be.
@@ -145,32 +131,24 @@ pub struct NeighborhoodSummary {
     /// Local time (our clock) this summary was last received.
     ///
     /// Local-only and never gossiped: `#[serde(skip)]` keeps it off the wire, so
-    /// a peer cannot set it. #493: eviction used to rank on `path_reliability`
-    /// and `timestamp`, both of which the announcer chooses, so a hostile peer
-    /// pinned entries by claiming high reliability and future timestamps.
+    /// a peer cannot set it, and it is the ONLY field eviction ranks on (#493).
+    /// `path_reliability` and `timestamp` are chosen by the announcer, so ranking
+    /// on them let a hostile peer pin entries by claiming a high score and a
+    /// future timestamp.
+    ///
+    /// A corroboration count (distinct sources that carried the summary) was
+    /// tried first and rejected: peer identities are cheap to mint, so counting
+    /// them ranks an attacker's Sybils above an honest single-source newcomer.
+    /// Our own receive time is the one ordering signal here that cannot be
+    /// forged at all.
     #[serde(skip)]
     pub observed_at: u64,
-    /// Distinct peers that have carried this summary to us, capped at
-    /// `MAX_SUMMARY_SOURCES`.
-    ///
-    /// Local-only, like `observed_at`: this is the corroboration we witnessed,
-    /// not a claim we were given.
-    #[serde(skip)]
-    pub corroborated_by: Vec<PeerId>,
 }
 
 impl NeighborhoodSummary {
-    /// Record that `from` carried this summary at `now` (our clock).
-    ///
-    /// Idempotent per source: re-hearing the same peer does not inflate the
-    /// corroboration count, and the list stops growing at `MAX_SUMMARY_SOURCES`.
-    pub(crate) fn note_observed(&mut self, from: PeerId, now: u64) {
+    /// Record that we received this summary at `now` (our clock).
+    pub(crate) fn touch(&mut self, now: u64) {
         self.observed_at = now;
-        if self.corroborated_by.len() < MAX_SUMMARY_SOURCES
-            && !self.corroborated_by.contains(&from)
-        {
-            self.corroborated_by.push(from);
-        }
     }
 }
 
@@ -415,14 +393,12 @@ impl NeighborhoodTable {
                 if let Some(existing) = self.summaries.iter_mut().find(|s| {
                     s.hop_count == our_hops && s.reachable_hints == neighbor_summary.reachable_hints
                 }) {
-                    // Local evidence accumulates whether or not the announcer
-                    // claims a fresher timestamp: we did hear it again, from this
-                    // peer, now (and an asserted timestamp cannot suppress that).
-                    existing.note_observed(from_peer, now);
+                    // We heard it again, now. That is local evidence, and an
+                    // asserted timestamp cannot suppress it (#493).
+                    existing.touch(now);
                     // Update if fresher
                     if gossip.timestamp > existing.timestamp {
                         let observed_at = existing.observed_at;
-                        let corroborated_by = existing.corroborated_by.clone();
                         *existing = NeighborhoodSummary {
                             total_reachable: neighbor_summary.total_reachable,
                             reachable_hints: neighbor_summary.reachable_hints,
@@ -430,20 +406,17 @@ impl NeighborhoodTable {
                             hop_count: our_hops,
                             timestamp: gossip.timestamp,
                             observed_at,
-                            corroborated_by,
                         };
                     }
                 } else {
-                    let mut candidate = NeighborhoodSummary {
+                    let candidate = NeighborhoodSummary {
                         total_reachable: neighbor_summary.total_reachable,
                         reachable_hints: neighbor_summary.reachable_hints,
                         path_reliability: neighbor_summary.path_reliability,
                         hop_count: our_hops,
                         timestamp: gossip.timestamp,
                         observed_at: now,
-                        corroborated_by: Vec::new(),
                     };
-                    candidate.note_observed(from_peer, now);
                     self.insert_bounded_summary(candidate, now);
                 }
             }
@@ -467,10 +440,11 @@ impl NeighborhoodTable {
                 path_reliability: gateway.cell_summary.avg_reliability,
                 hop_count: gateway.hops_away,
                 timestamp: gateway.last_updated,
-                // Local-only fields are skipped on the wire; the receiver fills
-                // its own when it hears this.
-                observed_at: 0,
-                corroborated_by: Vec::new(),
+                // Outgoing copy: `observed_at` is skipped on the wire and the
+                // receiver stamps its own. It is set from our gateway record
+                // rather than zero so a locally derived summary is never ranked
+                // as older than it is (#493 review).
+                observed_at: gateway.last_updated,
             };
 
             // Check if we already have this summary and only add if newer
@@ -546,34 +520,32 @@ impl NeighborhoodTable {
 
     /// Insert a summary, keeping at most `MAX_STORED_SUMMARIES`.
     ///
-    /// The weakest stored entry is replaced only by a candidate that ranks above
-    /// it on LOCALLY RECORDED evidence (#493): first how many distinct sources
-    /// we have seen carry it, then how recently we saw it. The announcer's
-    /// `path_reliability` and `timestamp` are deliberately NOT in the rank: both
-    /// are chosen by the peer, so ranking on them let a hostile announcer pin
-    /// entries by claiming perfect reliability and future timestamps.
+    /// The replaced entry is the one we have not heard for longest, measured by
+    /// OUR clock; a candidate takes its place only if we received it more
+    /// recently than that (#493). Nothing the announcer chooses is in the rank.
     ///
-    /// An entry we have not heard again for `SUMMARY_STALE_AFTER_SECS` yields
-    /// regardless of its corroboration, so a table that filled up cannot deadlock
-    /// against knowledge we have not heard yet.
-    fn insert_bounded_summary(&mut self, candidate: NeighborhoodSummary, now: u64) {
+    /// Consequences, stated rather than papered over: an asserted `timestamp` or
+    /// `path_reliability` can no longer pin the table, and a flood of fresh
+    /// distinct summaries can still churn it -- that is inherent to any bounded
+    /// cache keyed by attacker-supplied identities, and ranking on claimed values
+    /// did not prevent it either (it only moved the cheapest attack from flooding
+    /// to lying). Ordering by local receive time keeps the cheapest remaining
+    /// attack visible and bounded by the per-message summary cap.
+    fn insert_bounded_summary(&mut self, candidate: NeighborhoodSummary, _now: u64) {
         if self.summaries.len() < MAX_STORED_SUMMARIES {
             self.summaries.push(candidate);
             return;
         }
-        let rank = |s: &NeighborhoodSummary| (s.corroborated_by.len(), s.observed_at);
         let weakest = self
             .summaries
             .iter()
             .enumerate()
-            .min_by(|(_, a), (_, b)| rank(a).cmp(&rank(b)))
+            .min_by_key(|(_, s)| s.observed_at)
             .map(|(i, _)| i);
         let Some(i) = weakest else {
             return;
         };
-        let weakest_rank = rank(&self.summaries[i]);
-        let stale = now.saturating_sub(self.summaries[i].observed_at) > SUMMARY_STALE_AFTER_SECS;
-        if stale || rank(&candidate) > weakest_rank {
+        if candidate.observed_at > self.summaries[i].observed_at {
             self.summaries[i] = candidate;
         }
     }
@@ -589,20 +561,13 @@ impl NeighborhoodTable {
             unique_summaries
                 .entry(key)
                 .and_modify(|existing| {
+                    // The local evidence survives either copy, so keep the newest
+                    // of it even when the other copy's asserted fields win.
                     existing.observed_at = existing.observed_at.max(summary.observed_at);
-                    for peer in &summary.corroborated_by {
-                        if existing.corroborated_by.len() < MAX_SUMMARY_SOURCES
-                            && !existing.corroborated_by.contains(peer)
-                        {
-                            existing.corroborated_by.push(*peer);
-                        }
-                    }
                     if summary.timestamp > existing.timestamp {
                         let observed_at = existing.observed_at;
-                        let corroborated_by = existing.corroborated_by.clone();
                         *existing = NeighborhoodSummary {
                             observed_at,
-                            corroborated_by,
                             ..summary.clone()
                         };
                     }
@@ -804,7 +769,6 @@ mod tests {
             hop_count: 1,
             timestamp: current_timestamp(),
             observed_at: 0,
-            corroborated_by: Vec::new(),
         };
 
         let gossip = NeighborhoodGossip {
@@ -845,7 +809,6 @@ mod tests {
             hop_count: 3, // This exceeds max_hops (2)
             timestamp: current_timestamp(),
             observed_at: 0,
-            corroborated_by: Vec::new(),
         };
 
         let gossip = NeighborhoodGossip {
@@ -1101,7 +1064,6 @@ mod tests {
             hop_count: 1, // A is 1 hop from C
             timestamp: current_timestamp(),
             observed_at: 0,
-            corroborated_by: Vec::new(),
         };
 
         let gossip = NeighborhoodGossip {
@@ -1146,7 +1108,6 @@ mod tests {
             hop_count: 1,
             timestamp: now - 100, // Older
             observed_at: 0,
-            corroborated_by: Vec::new(),
         };
 
         let new_summary = NeighborhoodSummary {
@@ -1156,7 +1117,6 @@ mod tests {
             hop_count: 1,
             timestamp: now, // Newer
             observed_at: 0,
-            corroborated_by: Vec::new(),
         };
 
         // Process old version first
@@ -1199,8 +1159,6 @@ mod tests {
             hop_count: hops,
             timestamp: current_timestamp(),
             observed_at: current_timestamp(),
-            // One source: a summary that exists has at least been heard once.
-            corroborated_by: vec![make_peer_id(1)],
         }
     }
 
@@ -1365,25 +1323,23 @@ mod tests {
     }
 
     #[test]
-    fn test_eviction_ranks_local_evidence_not_asserted_reliability() {
+    fn test_eviction_ranks_local_receipt_not_asserted_values() {
+        let base = current_timestamp();
         let mut table = NeighborhoodTable::new();
         for i in 0..MAX_STORED_SUMMARIES as u32 {
-            // hop 2 so these never collide with the incoming hop-1 summary.
             let mut summary = make_summary(5000 + i, 2, 0.5);
-            // Three distinct peers carried each entry to us: evidence we own,
-            // not a score the announcer chose for itself.
-            summary.corroborated_by = vec![make_peer_id(1), make_peer_id(2), make_peer_id(3)];
+            summary.observed_at = base;
             table.summaries.push(summary);
         }
         assert_eq!(table.summary_count(), MAX_STORED_SUMMARIES);
 
-        // #493: a newcomer claiming PERFECT reliability, carried by one peer, must
-        // not displace an entry corroborated by three. Under the old rank
-        // (path_reliability, timestamp) this evicted on the spot, so 64 entries
-        // holding a high claimed score could pin the table against everything.
-        table
-            .process_gossip(make_peer_id(9), make_gossip(vec![make_summary(7, 0, 1.0)]))
-            .expect("valid gossip");
+        // #493: a candidate claiming PERFECT reliability is not ranked on it. This
+        // one we received BEFORE the stored entries, so it does not displace any.
+        // Under the pre-#493 rank (path_reliability, timestamp) it evicted
+        // immediately, and 64 high-claimed-score entries could pin the table.
+        let mut claimed_best = make_summary(7, 2, 1.0);
+        claimed_best.observed_at = base.saturating_sub(60);
+        table.insert_bounded_summary(claimed_best, base);
         assert_eq!(table.summary_count(), MAX_STORED_SUMMARIES);
         assert!(
             table
@@ -1393,25 +1349,21 @@ mod tests {
             "asserted reliability must not buy eviction"
         );
 
-        // Local staleness is the escape hatch: once every stored entry is older
-        // than the horizon by OUR clock, new knowledge is admitted again instead
-        // of the table deadlocking behind corroborated entries.
-        let stale_at = current_timestamp() - SUMMARY_STALE_AFTER_SECS - 10;
-        for summary in table.summaries.iter_mut() {
-            summary.observed_at = stale_at;
-        }
-        table
-            .process_gossip(make_peer_id(9), make_gossip(vec![make_summary(8, 0, 0.0)]))
-            .expect("valid gossip");
+        // The same table DOES take an entry we received after the stored ones,
+        // whatever it claims: our own receipt time is the whole rank.
+        let mut claimed_worst = make_summary(8, 2, 0.0);
+        claimed_worst.observed_at = base.saturating_add(1);
+        table.insert_bounded_summary(claimed_worst, base.saturating_add(1));
         assert_eq!(table.summary_count(), MAX_STORED_SUMMARIES);
         assert!(
             table
                 .summaries
                 .iter()
                 .any(|s| s.reachable_hints == vec![make_hint(8)]),
-            "a stale table must admit new knowledge"
+            "the most recently received entry must win regardless of its claims"
         );
     }
+
 
     #[test]
     fn test_cleanup_tolerates_future_summary_timestamp() {
