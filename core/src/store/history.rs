@@ -509,46 +509,6 @@ mod tests {
     use super::*;
     use crate::store::backend::MemoryStorage;
 
-    /// #458: the retention bound applies to the store, not to the rows that
-    /// happen to parse. Unparsable rows are counted by `count()` and occupy the
-    /// store, but the removal count used to come from the parsible rows only, so
-    /// they could hold the history above `max_messages` forever.
-    #[test]
-    fn retention_reaches_its_bound_with_unparsable_rows_present() {
-        let backend = Arc::new(MemoryStorage::new());
-        let history = HistoryManager::new(backend.clone());
-
-        // Seven rows no reader can decode.
-        for i in 0..7u64 {
-            backend
-                .put(format!("msg_corrupt_{i}").as_bytes(), b"not json")
-                .unwrap();
-        }
-        // Five real records.
-        for i in 0..5u64 {
-            history
-                .add(MessageRecord {
-                    id: format!("good-{i}"),
-                    direction: MessageDirection::Sent,
-                    peer_id: "peer".to_string(),
-                    content: "c".to_string(),
-                    timestamp: i,
-                    sender_timestamp: i,
-                    delivered: true,
-                    hidden: false,
-                })
-                .unwrap();
-        }
-        assert_eq!(history.count(), 12);
-
-        // A max of 6 means the store must shed 6 rows. Only the five parsible
-        // rows can be ordered and removed, so all five go and the shortfall is
-        // reported; before the fix nothing at all was removed.
-        assert_eq!(history.enforce_retention(6).unwrap(), 5);
-        assert_eq!(history.count(), 7);
-        assert!(history.recent(None, 100).unwrap().is_empty());
-    }
-
     #[test]
     fn test_history_peer_matches_id_flavors() {
         // Real keypair so the pubkey filter derives a genuine identity_id
@@ -815,18 +775,64 @@ mod tests {
         // Check total raw count is 5
         assert_eq!(backend.count_prefix(b"msg_").unwrap(), 5);
 
-        // Call enforce_retention down to max_messages = 2
-        // Should return Ok(2) since there are 4 valid messages and we prune to 2
+        // Call enforce_retention down to max_messages = 2.
+        // The bound is on the STORE: five rows were scanned, so three must go -
+        // the three oldest parsible rows. The old expectation (2) encoded the
+        // defect this change fixes: it counted the parsible rows only, so an
+        // unparsable row could hold the store above its bound forever (#458).
         let pruned = history.enforce_retention(2).unwrap();
-        assert_eq!(pruned, 2);
+        assert_eq!(pruned, 3);
 
-        // Verify valid messages msg1 and msg2 were pruned, while msg3 and msg4 remain
+        // msg1, msg2 and msg3 are gone; the newest message survives.
         assert!(history.get("msg1".to_string()).unwrap().is_none());
         assert!(history.get("msg2".to_string()).unwrap().is_none());
-        assert!(history.get("msg3".to_string()).unwrap().is_some());
+        assert!(history.get("msg3".to_string()).unwrap().is_none());
         assert!(history.get("msg4".to_string()).unwrap().is_some());
 
-        // Verify the corrupt record is skipped (meaning it was not removed)
+        // The corrupt row cannot be ordered or removed, so the sweep leaves it in
+        // place and reports the shortfall; here one good row plus that row is two,
+        // which is the bound.
         assert!(backend.get(corrupt_key).unwrap().is_some());
+        assert_eq!(backend.count_prefix(b"msg_").unwrap(), 2);
+    }
+
+    /// #458: the retention bound applies to the store, not to the rows that
+    /// happen to parse. Unparsable rows are counted by `count()` and occupy the
+    /// store, but the removal count used to come from the parsible rows only, so
+    /// they could hold the history above `max_messages` forever.
+    #[test]
+    fn retention_reaches_its_bound_with_unparsable_rows_present() {
+        let backend = Arc::new(MemoryStorage::new());
+        let history = HistoryManager::new(backend.clone());
+
+        // Seven rows no reader can decode.
+        for i in 0..7u64 {
+            backend
+                .put(format!("msg_corrupt_{i}").as_bytes(), b"not json")
+                .unwrap();
+        }
+        // Five real records.
+        for i in 0..5u64 {
+            history
+                .add(MessageRecord {
+                    id: format!("good-{i}"),
+                    direction: MessageDirection::Sent,
+                    peer_id: "peer".to_string(),
+                    content: "c".to_string(),
+                    timestamp: i,
+                    sender_timestamp: i,
+                    delivered: true,
+                    hidden: false,
+                })
+                .unwrap();
+        }
+        assert_eq!(history.count(), 12);
+
+        // A max of 6 means the store must shed 6 rows. Only the five parsible
+        // rows can be ordered and removed, so all five go and the shortfall is
+        // reported; before the fix nothing at all was removed.
+        assert_eq!(history.enforce_retention(6).unwrap(), 5);
+        assert_eq!(history.count(), 7);
+        assert!(history.recent(None, 100).unwrap().is_empty());
     }
 }
