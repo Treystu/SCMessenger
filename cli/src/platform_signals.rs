@@ -6,10 +6,13 @@
 //     when any unicast address is added, removed or changed.
 //   - Linux: a minimal `NETLINK_ROUTE` socket subscribed to link and address
 //     groups, read on a dedicated blocking thread.
-//   - Other platforms (macOS, BSD): no notification source is wired yet
-//     (SCDynamicStore would need a new dependency). The caller falls back to a
-//     poll whose interval is computed from the live scheduler state, see
-//     `SeedDialClient::poll_interval`. Tracked in a follow-up issue.
+//   - macOS: `getifaddrs` sampled on a dedicated thread (issue #491). This is
+//     a poll, not a notification registration: SCDynamicStore would need a new
+//     dependency and an event-loop integration, and is still the named
+//     remainder. What #491 cures is that macOS had no source at all, so the
+//     caller fell back to the scheduler-interval poll (`poll_interval`); it now
+//     gets a 2 s sampler that fires only on an actual address/flag change.
+//   - Other platforms (BSD): no source; the caller polls.
 //
 // F3: power state. Derived from the platform where it is cheap (Linux
 // `/sys/class/power_supply`, Windows `GetSystemPowerStatus`). When the
@@ -382,7 +385,143 @@ fn platform_start(notify: &Arc<Notify>, alive: &Arc<AtomicBool>) -> bool {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Whether the sampled interface set differs from the previous sample.
+///
+/// Both sides are the sorted `name|flags|addr` lists [`interface_signature`]
+/// produces, so ordering is never mistaken for a change. Kept portable and
+/// pure so the comparison is testable on hosts that have no getifaddrs path.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn interface_signature_changed(previous: &[String], next: &[String]) -> bool {
+    previous != next
+}
+
+/// How often the macOS source samples the interface set.
+///
+/// Two seconds is the cost bound: each sample is one `getifaddrs` call and a
+/// sort of a handful of rows, and a handover that is noticed two seconds late
+/// still beats the scheduler-interval poll it replaces.
+#[cfg(target_os = "macos")]
+const MACOS_INTERFACE_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Largest numeric host a scored sockaddr can produce (an IPv6 literal).
+#[cfg(target_os = "macos")]
+const MACOS_HOST_BUF: usize = 128;
+
+/// Sorted `name|flags|address` view of the local interface set (#491).
+///
+/// `None` means the OS refused the snapshot; the caller keeps the previous one
+/// rather than treating a refused read as a change.
+#[cfg(target_os = "macos")]
+fn interface_signature() -> Option<Vec<String>> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs writes an owned linked list into `list` on success and
+    // is paired with the freeifaddrs call at the end of this function.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut cursor = list;
+    while !cursor.is_null() {
+        // SAFETY: cursor walks the list just returned; each node stays valid
+        // until freeifaddrs below.
+        let ifa = unsafe { &*cursor };
+        // SAFETY: ifa_name is a NUL-terminated string owned by the node.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        let mut address = String::new();
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: a non-null ifa_addr points at a sockaddr whose family
+            // determines its length.
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int;
+            let length = match family {
+                libc::AF_INET => std::mem::size_of::<libc::sockaddr_in>(),
+                libc::AF_INET6 => std::mem::size_of::<libc::sockaddr_in6>(),
+                _ => 0,
+            };
+            if length > 0 {
+                let mut host = [0 as libc::c_char; MACOS_HOST_BUF];
+                // SAFETY: ifa_addr is valid for `length` bytes per its family
+                // and `host` is a writable buffer of the size passed.
+                let rc = unsafe {
+                    libc::getnameinfo(
+                        ifa.ifa_addr,
+                        length as libc::socklen_t,
+                        host.as_mut_ptr(),
+                        host.len() as libc::socklen_t,
+                        std::ptr::null_mut(),
+                        0,
+                        libc::NI_NUMERICHOST,
+                    )
+                };
+                if rc == 0 {
+                    // SAFETY: on success getnameinfo wrote a NUL-terminated
+                    // numeric host into `host`.
+                    address = unsafe { std::ffi::CStr::from_ptr(host.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+        }
+        entries.push(format!("{}|{}|{}", name, ifa.ifa_flags, address));
+        // SAFETY: ifa_next is null at the end of the list returned above.
+        cursor = unsafe { (*cursor).ifa_next };
+    }
+    // SAFETY: the list came from getifaddrs and is freed exactly once here.
+    unsafe { libc::freeifaddrs(list) };
+    entries.sort();
+    Some(entries)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_start(notify: &Arc<Notify>, alive: &Arc<AtomicBool>) -> bool {
+    // The first sample is the baseline: registering must not look like a
+    // change, or every start would fire a spurious wake.
+    let Some(baseline) = interface_signature() else {
+        tracing::warn!(
+            "[DISCOVERY] getifaddrs failed; falling back to scheduler-driven poll"
+        );
+        return false;
+    };
+    let notify = Arc::clone(notify);
+    let alive_flag = Arc::clone(alive);
+    let spawned = std::thread::Builder::new()
+        .name("scm-macos-ifwatch".to_string())
+        .spawn(move || {
+            let mut previous = baseline;
+            alive_flag.store(true, Ordering::SeqCst);
+            loop {
+                std::thread::sleep(MACOS_INTERFACE_POLL);
+                // A refused snapshot is not a change: keep the last good one so
+                // a transient failure cannot fake a handover.
+                let Some(next) = interface_signature() else {
+                    continue;
+                };
+                if interface_signature_changed(&previous, &next) {
+                    previous = next;
+                    notify.notify_one();
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => {
+            tracing::info!(
+                "[DISCOVERY] network-change source: getifaddrs sample ({}s)",
+                MACOS_INTERFACE_POLL.as_secs()
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "[DISCOVERY] interface watch thread spawn failed ({}); falling back to scheduler-driven poll",
+                e
+            );
+            false
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn platform_start(_notify: &Arc<Notify>, _alive: &Arc<AtomicBool>) -> bool {
     false
 }
@@ -443,6 +582,26 @@ mod tests {
     #[test]
     fn detect_power_state_never_panics() {
         let _ = detect_power_state();
+    }
+
+    #[test]
+    fn interface_signature_comparison_is_about_content_not_identity() {
+        let baseline = vec![
+            "en0|34915|192.168.1.20".to_string(),
+            "lo0|32841|127.0.0.1".to_string(),
+        ];
+        // The same set in the same sorted order is not a change.
+        assert!(!interface_signature_changed(&baseline, &baseline.clone()));
+        // A handover: the old address goes and the carrier one arrives.
+        let mut handover = baseline.clone();
+        handover[0] = "en0|34915|166.196.8.97".to_string();
+        assert!(interface_signature_changed(&baseline, &handover));
+        // A link that went down is a change even with the address unchanged.
+        let mut down = baseline.clone();
+        down[0] = "en0|19|192.168.1.20".to_string();
+        assert!(interface_signature_changed(&baseline, &down));
+        // An interface appearing or disappearing is a change.
+        assert!(interface_signature_changed(&baseline, &[]));
     }
 
     #[cfg(any(windows, target_os = "linux"))]
