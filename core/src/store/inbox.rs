@@ -47,6 +47,24 @@ fn deserialize_received_message(data: &[u8]) -> Result<ReceivedMessage, bincode:
 const MAX_SEEN_IDS: usize = 50_000;
 
 const SEEN_IDS_KEY: &[u8] = b"inbox_seen_ids";
+/// Insertion order of [`SEEN_IDS_KEY`], oldest first, so eviction is by age.
+const SEEN_ORDER_KEY: &[u8] = b"inbox_seen_order";
+
+/// Drop the oldest hashes until `order` is within `max`, returning the evicted
+/// hashes so the caller can remove them from the set (#463).
+///
+/// The persistent path used to evict by taking 1000 arbitrary members of the
+/// seen set. Hash-set iteration order has nothing to do with age, so an id
+/// recorded moments ago could be dropped while year-old ids stayed - and a
+/// replay of that just-evicted message then passed `is_duplicate` and was
+/// stored again, which is exactly what the seen set exists to prevent.
+fn trim_seen_order(order: &mut Vec<[u8; 32]>, max: usize) -> Vec<[u8; 32]> {
+    if order.len() <= max {
+        return Vec::new();
+    }
+    let excess = order.len() - max;
+    order.drain(..excess).collect()
+}
 const MESSAGES_PREFIX: &[u8] = b"inbox_msg_";
 
 /// A received message record
@@ -201,20 +219,33 @@ impl Inbox {
                     return false; // Duplicate
                 }
 
-                // Add to seen set
-                seen_ids.insert(hash);
+                // Insertion order, so eviction is oldest-first (#463).
+                let mut seen_order: Vec<[u8; 32]> = db
+                    .get(SEEN_ORDER_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| bincode::deserialize(&bytes).ok())
+                    .unwrap_or_default();
+                // A store written before the order existed has a set but no
+                // order: seed it once from the set so the bound applies from the
+                // next insert on. The seed order is arbitrary but bounded, which
+                // is what the old eviction was; every insert after it is exact.
+                if seen_order.is_empty() && !seen_ids.is_empty() {
+                    seen_order.extend(seen_ids.iter().copied());
+                }
 
-                // Evict if needed (simple approach: keep most recent)
-                if seen_ids.len() > MAX_SEEN_IDS {
-                    // In a real impl, we'd track order. For now, just clear oldest randomly
-                    let to_remove: Vec<_> = seen_ids.iter().take(1000).cloned().collect();
-                    for h in to_remove {
-                        seen_ids.remove(&h);
-                    }
+                // Add to seen set and to the order, then evict by age.
+                seen_ids.insert(hash);
+                seen_order.push(hash);
+                for evicted in trim_seen_order(&mut seen_order, MAX_SEEN_IDS) {
+                    seen_ids.remove(&evicted);
                 }
 
                 if let Ok(bytes) = bincode::serialize(&seen_ids) {
                     let _ = db.put(SEEN_IDS_KEY, &bytes);
+                }
+                if let Ok(bytes) = bincode::serialize(&seen_order) {
+                    let _ = db.put(SEEN_ORDER_KEY, &bytes);
                 }
 
                 // Store message
@@ -392,6 +423,28 @@ mod tests {
                 .as_secs(),
             sender_public_key_hex: None,
         }
+    }
+
+    /// #463: eviction drops the OLDEST ids, never a recent one, and the set is
+    /// bounded by the same number the memory backend uses.
+    #[test]
+    fn seen_id_eviction_is_oldest_first() {
+        let mut order: Vec<[u8; 32]> = (0u8..5).map(|i| [i; 32]).collect();
+        let evicted = trim_seen_order(&mut order, 3);
+        assert_eq!(evicted, vec![[0u8; 32], [1u8; 32]]);
+        assert_eq!(order, vec![[2u8; 32], [3u8; 32], [4u8; 32]]);
+
+        // Under the bound nothing is evicted, and a repeated trim is a no-op.
+        assert!(trim_seen_order(&mut order, 3).is_empty());
+        assert!(trim_seen_order(&mut order, 10).is_empty());
+        assert_eq!(order.len(), 3);
+
+        // The newest insert is always the one that survives a same-size trim:
+        // this is the replay window the arbitrary eviction opened.
+        order.push([9u8; 32]);
+        let evicted = trim_seen_order(&mut order, 3);
+        assert_eq!(evicted, vec![[2u8; 32]]);
+        assert_eq!(order.last(), Some(&[9u8; 32]));
     }
 
     #[test]
