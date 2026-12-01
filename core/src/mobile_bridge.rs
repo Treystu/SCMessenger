@@ -8334,4 +8334,54 @@ mod tests {
             "exactly one echo per report: no ping-pong"
         );
     }
+
+    /// #804 review condition: the lock retry must live in `HistoryManager::new`
+    /// itself, because the caller-side retry was removed precisely so no caller
+    /// has to know about it. Proving it here closes the loop a reader cannot
+    /// close from `open_with_lock_retry`'s own unit tests: those pin the loop's
+    /// control flow, not that this constructor is wired to it.
+    ///
+    /// The holder is dropped *while the open is inside the retry budget*, which
+    /// is the real stop -> Start shape (a previous handle still releasing its
+    /// sled file lock). A constructor without an internal retry fails on the
+    /// first attempt here and this assertion is what would catch that.
+    #[test]
+    fn history_manager_new_retries_a_holder_that_is_still_releasing() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "scm-477-history-releasing-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("fixture directory");
+        let db_path = dir.join("history.db");
+
+        // Hold the exact file `HistoryManager::new` will open.
+        let holder = sled::Config::default()
+            .path(&db_path)
+            .open()
+            .expect("the holder must take the sled file lock");
+
+        let dir_for_opener = dir.clone();
+        let opener = std::thread::spawn(move || {
+            super::HistoryManager::new(dir_for_opener.to_string_lossy().into_owned())
+        });
+
+        // Release the holder while the opener is inside its retry budget
+        // (production budget is 50 x 100 ms), never before it starts.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(holder);
+
+        let opened = opener.join().expect("the opener thread must not panic");
+        assert!(
+            opened.is_ok(),
+            "HistoryManager::new must retry a releasing holder's lock instead of \
+             reporting a degraded store, got {:?}",
+            opened.as_ref().err()
+        );
+        drop(opened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
