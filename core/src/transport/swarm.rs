@@ -4671,8 +4671,8 @@ pub async fn start_swarm_with_config(
 
         // Subscribe to default topics immediately (lobby + mesh)
         // The lobby topic is the wildcard discovery channel
-        let lobby_topic = libp2p::gossipsub::IdentTopic::new("sc-lobby");
-        let mesh_topic = libp2p::gossipsub::IdentTopic::new("sc-mesh");
+        let lobby_topic = libp2p::gossipsub::IdentTopic::new(crate::TOPIC_LOBBY);
+        let mesh_topic = libp2p::gossipsub::IdentTopic::new(crate::TOPIC_MESH);
         let delivery_convergence_topic =
             libp2p::gossipsub::IdentTopic::new(DELIVERY_CONVERGENCE_TOPIC);
 
@@ -5600,7 +5600,7 @@ pub async fn start_swarm_with_config(
                         }) {
                             if let Ok(cover_msg) = gen.generate_cover_message() {
                                 if let Ok(bytes) = bincode::serialize(&cover_msg) {
-                                    let topic = libp2p::gossipsub::IdentTopic::new("sc-mesh");
+                                    let topic = libp2p::gossipsub::IdentTopic::new(crate::TOPIC_MESH);
                                     let _ = swarm.behaviour_mut().gossipsub.publish(topic, bytes);
                                 }
                             }
@@ -9650,8 +9650,8 @@ pub async fn start_swarm_with_config(
         }
 
         // Keep default topic parity with native.
-        let lobby_topic = libp2p::gossipsub::IdentTopic::new("sc-lobby");
-        let mesh_topic = libp2p::gossipsub::IdentTopic::new("sc-mesh");
+        let lobby_topic = libp2p::gossipsub::IdentTopic::new(crate::TOPIC_LOBBY);
+        let mesh_topic = libp2p::gossipsub::IdentTopic::new(crate::TOPIC_MESH);
         let delivery_convergence_topic =
             libp2p::gossipsub::IdentTopic::new(DELIVERY_CONVERGENCE_TOPIC);
         if let Err(e) = swarm.behaviour_mut().gossipsub.subscribe(&lobby_topic) {
