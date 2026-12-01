@@ -425,7 +425,8 @@ impl HistoryManager {
             .scan_prefix(b"msg_")
             .map_err(|_| IronCoreError::StorageError)?;
 
-        if all.len() <= max_messages as usize {
+        let total = all.len();
+        if total <= max_messages as usize {
             return Ok(0);
         }
 
@@ -448,7 +449,26 @@ impl HistoryManager {
 
         records.sort_by_key(|a| a.1.timestamp);
 
-        let to_remove = records.len().saturating_sub(max_messages as usize);
+        // The bound applies to the STORE, not to the rows that happen to parse.
+        // An unparsable record still occupies the store and is still counted by
+        // `count()`, but the old removal count came from `records.len()`, so those
+        // rows could hold the history above `max_messages` forever - ten thousand
+        // corrupt rows plus five hundred good ones at max 1000 removed nothing at
+        // all. Only parsible rows can be removed (the rest have no timestamp to
+        // order them by), so the sweep removes `total - max` where it can and says
+        // so where it cannot.
+        let over = total.saturating_sub(max_messages as usize);
+        let to_remove = over.min(records.len());
+        if to_remove < over {
+            tracing::warn!(
+                scanned = total,
+                unparsable = total - records.len(),
+                removable = records.len(),
+                over,
+                max_messages,
+                "history retention cannot reach its bound: unparsable records are not removable"
+            );
+        }
         for (key, _) in records.iter().take(to_remove) {
             self.backend
                 .remove(key)
@@ -488,6 +508,46 @@ impl HistoryManager {
 mod tests {
     use super::*;
     use crate::store::backend::MemoryStorage;
+
+    /// #458: the retention bound applies to the store, not to the rows that
+    /// happen to parse. Unparsable rows are counted by `count()` and occupy the
+    /// store, but the removal count used to come from the parsible rows only, so
+    /// they could hold the history above `max_messages` forever.
+    #[test]
+    fn retention_reaches_its_bound_with_unparsable_rows_present() {
+        let backend = Arc::new(MemoryStorage::new());
+        let history = HistoryManager::new(backend.clone());
+
+        // Seven rows no reader can decode.
+        for i in 0..7u64 {
+            backend
+                .put(format!("msg_corrupt_{i}").as_bytes(), b"not json")
+                .unwrap();
+        }
+        // Five real records.
+        for i in 0..5u64 {
+            history
+                .add(MessageRecord {
+                    id: format!("good-{i}"),
+                    direction: MessageDirection::Sent,
+                    peer_id: "peer".to_string(),
+                    content: "c".to_string(),
+                    timestamp: i,
+                    sender_timestamp: i,
+                    delivered: true,
+                    hidden: false,
+                })
+                .unwrap();
+        }
+        assert_eq!(history.count(), 12);
+
+        // A max of 6 means the store must shed 6 rows. Only the five parsible
+        // rows can be ordered and removed, so all five go and the shortfall is
+        // reported; before the fix nothing at all was removed.
+        assert_eq!(history.enforce_retention(6).unwrap(), 5);
+        assert_eq!(history.count(), 7);
+        assert!(history.recent(None, 100).unwrap().is_empty());
+    }
 
     #[test]
     fn test_history_peer_matches_id_flavors() {
