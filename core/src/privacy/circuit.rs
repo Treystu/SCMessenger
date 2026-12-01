@@ -203,6 +203,29 @@ impl FeedbackStore {
         self.posteriors.get(peer_id).map(ForwardingPosterior::mean)
     }
 
+    /// Re-seed a relay's prior from an externally supplied score, but only while
+    /// it has no attributed outcome (#778).
+    ///
+    /// `seed_from_pool` inserts a prior for every pool peer, so `mean` answers for
+    /// all of them and `relay_score` never falls back to `reliability_score`.
+    /// Without this, `update_peer_reliability` rewrote a field that selection had
+    /// stopped reading: the call succeeded and changed nothing.
+    ///
+    /// A peer WITH attributed outcomes keeps them. Replacing that posterior from a
+    /// bare score would discard the custody evidence the proven-diversity floor is
+    /// built on, which is the opposite of what a reliability update may do.
+    /// Returns true when the prior was re-seeded.
+    pub fn reseed_prior_without_outcomes(&mut self, peer_id: &str, score: f32) -> bool {
+        match self.posteriors.get(peer_id) {
+            Some(existing) if existing.observations() > 0.0 => false,
+            _ => {
+                self.posteriors
+                    .insert(peer_id.to_string(), ForwardingPosterior::cold_start(score));
+                true
+            }
+        }
+    }
+
     /// Whether this relay has outcomes beyond its prior.
     ///
     /// This is the spec's "node with outcome history": the identity the floor
@@ -641,13 +664,21 @@ impl CircuitBuilder {
         peer_id: &str,
         score: f32,
     ) -> Result<(), CircuitError> {
+        let clamped = score.clamp(0.0, 1.0);
         let peer = self
             .peers
             .iter_mut()
             .find(|p| p.peer_id == peer_id)
             .ok_or(CircuitError::PeerNotFound)?;
 
-        peer.reliability_score = score.clamp(0.0, 1.0);
+        peer.reliability_score = clamped;
+        // #778: selection ranks by the posterior mean, and `seed_from_pool` gives
+        // every peer one at construction, so writing the score alone moved no
+        // ranking. A peer without attributed outcomes has its prior re-seeded from
+        // this score; a peer with outcomes keeps its evidence, and the stored score
+        // remains the fallback `relay_score` uses when no posterior exists.
+        self.feedback
+            .reseed_prior_without_outcomes(peer_id, clamped);
         Ok(())
     }
 }
@@ -1040,8 +1071,34 @@ mod tests {
         let config = CircuitConfig::default();
         let mut builder = CircuitBuilder::new(peers, config).unwrap();
 
+        // #778: asserting only that the call returned Ok() is what let the defect
+        // live: every pool peer already had a posterior from seed_from_pool, so the
+        // update wrote a field selection had stopped reading. The update must move
+        // the score selection actually ranks by.
+        let before = builder.feedback().mean("peer_0").unwrap();
         let result = builder.update_peer_reliability("peer_0", 0.95);
         assert!(result.is_ok());
+        let after = builder.feedback().mean("peer_0").unwrap();
+        assert!(
+            after > before,
+            "reliability update must reach the selection score: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn test_reliability_update_keeps_attributed_outcomes() {
+        let peers = create_test_peers(5);
+        let mut builder = CircuitBuilder::new(peers, CircuitConfig::default()).unwrap();
+
+        // A peer with custody evidence keeps it: a bare score must not overwrite
+        // the attributed outcomes the proven-diversity floor counts (#778).
+        builder.record_custody_chain(&["peer_1".to_string()], 0, true);
+        let proven = builder.feedback().mean("peer_1").unwrap();
+        assert!(builder.feedback().has_history("peer_1"));
+
+        builder.update_peer_reliability("peer_1", 0.0).unwrap();
+        assert_eq!(builder.feedback().mean("peer_1").unwrap(), proven);
+        assert!(builder.feedback().has_history("peer_1"));
     }
 
     #[test]
