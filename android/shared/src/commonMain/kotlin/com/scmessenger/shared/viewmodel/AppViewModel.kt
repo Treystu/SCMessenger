@@ -31,6 +31,15 @@ open class AppViewModel(
 
     fun startService() {
         if (_serviceState.value.isRunning) return
+        // #798: "start() returned" is not "a transport is running". Both platform
+        // actuals are still stubs, so claiming Connected here told the operator a
+        // mesh existed while sendMessage() could only ever fail. Report the state
+        // the platform can actually deliver, and name why.
+        if (!networking.isSupported) {
+            _serviceState.value = ServiceState.ERROR
+            _connectionStatus.value = "Networking is not wired on this platform yet"
+            return
+        }
         scope.launch {
             _serviceState.value = ServiceState.STARTING
             try {

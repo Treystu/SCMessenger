@@ -7,6 +7,13 @@ package com.scmessenger.shared.platform
  * This is a stub — real implementation will bind to the Rust core.
  */
 actual class PlatformNetworking {
+    /**
+     * False until the actual below binds to the Rust core: `start()` returns
+     * without starting libp2p, so a caller that reported Connected from it was
+     * describing a stack that does not exist (#798).
+     */
+    actual val isSupported: Boolean get() = false
+
     actual suspend fun start(storagePath: String) {
         // TODO: Initialize libp2p via Rust FFI on desktop
         // val core = IronCore(storagePath)

@@ -8,6 +8,13 @@ package com.scmessenger.shared.platform
  * continues to live in app/src/main/.
  */
 actual class PlatformNetworking {
+    /**
+     * False until the actual below delegates to MeshRepository: `start()` returns
+     * without starting a transport, so a caller that reported Connected from it
+     * was describing a stack that does not exist (#798).
+     */
+    actual val isSupported: Boolean get() = false
+
     actual suspend fun start(storagePath: String) {
         // TODO: Delegate to MeshRepository init on Android
         // val repo = MeshRepository(context)
