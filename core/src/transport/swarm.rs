@@ -329,6 +329,10 @@ fn is_ledger_exchange_path_failure(error: &request_response::OutboundFailure) ->
 /// The `[RX-REG]` line for a registration request that failed in the transport
 /// (#517).
 ///
+/// Deliberately says `registration`, not `register_identity`: the pending map is
+/// keyed by request id and carries both Register and Deregister waiters, so the
+/// failure arm cannot tell them apart. The send sites do, and say so.
+///
 /// The bridge's `[RX-STALL]` line can only report that a peer did not answer
 /// within the 45 s bound: it never sees the request id the transport created, nor
 /// how the request-response protocol ended. Those two facts live here, so a device
@@ -341,7 +345,7 @@ fn registration_failure_line(
     error: &request_response::OutboundFailure,
 ) -> String {
     format!(
-        "[RX-REG] register_identity outcome=failure request_id={} peer={} path_failure={} error={}",
+        "[RX-REG] registration outcome=failure request_id={} peer={} path_failure={} error={}",
         request_id,
         peer,
         is_ledger_exchange_path_failure(error),
@@ -6341,7 +6345,7 @@ pub async fn start_swarm_with_config(
                                     // line, because it means the pending map and
                                     // the protocol have drifted apart.
                                     tracing::debug!(
-                                        "[RX-REG] register_identity outcome=failure unattributed=true request_id={:?} peer={} error={}",
+                                        "[RX-REG] registration outcome=failure unattributed=true request_id={:?} peer={} error={}",
                                         request_id,
                                         peer,
                                         error
@@ -8853,6 +8857,11 @@ pub async fn start_swarm_with_config(
                                     .registration
                                     .send_request(&peer_id, RegistrationMessage::Deregister(request));
                                 pending_registration_replies.insert(request_id, reply);
+                                tracing::debug!(
+                                    "[RX-REG] registration outcome=sent kind=deregister request_id={:?} peer={}",
+                                    request_id,
+                                    peer_id
+                                );
                             }
 
                             SwarmCommand::RequestAddressReflection { peer_id, reply } => {
@@ -9927,7 +9936,7 @@ pub async fn start_swarm_with_config(
                                     .send_request(&peer_id, RegistrationMessage::Register(request));
                                 pending_registration_replies.insert(request_id, reply);
                                 tracing::debug!(
-                                    "[RX-REG] register_identity outcome=sent request_id={:?} peer={}",
+                                    "[RX-REG] registration outcome=sent kind=register request_id={:?} peer={}",
                                     request_id,
                                     peer_id
                                 );
@@ -9942,6 +9951,11 @@ pub async fn start_swarm_with_config(
                                     .registration
                                     .send_request(&peer_id, RegistrationMessage::Deregister(request));
                                 pending_registration_replies.insert(request_id, reply);
+                                tracing::debug!(
+                                    "[RX-REG] registration outcome=sent kind=deregister request_id={:?} peer={}",
+                                    request_id,
+                                    peer_id
+                                );
                             }
                             SwarmCommand::RequestAddressReflection { peer_id, reply } => {
                                 if peer_is_blocked(&core_handle, peer_id) {
@@ -10440,7 +10454,7 @@ pub async fn start_swarm_with_config(
                                             let _ = reply_tx.send(Err(error.to_string())).await;
                                         } else {
                                             tracing::debug!(
-                                                "[RX-REG] register_identity outcome=failure unattributed=true request_id={:?} peer={} error={}",
+                                                "[RX-REG] registration outcome=failure unattributed=true request_id={:?} peer={} error={}",
                                                 request_id,
                                                 peer,
                                                 error
@@ -12586,7 +12600,7 @@ mod tests {
             "RequestId(41)",
             &OutboundFailure::ConnectionClosed,
         );
-        assert!(on_path.starts_with("[RX-REG] register_identity outcome=failure"));
+        assert!(on_path.starts_with("[RX-REG] registration outcome=failure"));
         assert!(on_path.contains("request_id=RequestId(41)"));
         assert!(on_path.contains("peer=12D3KooWpeer"));
         assert!(on_path.contains("path_failure=true"));
