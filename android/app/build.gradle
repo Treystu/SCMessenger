@@ -370,8 +370,14 @@ if (localPropsFile.exists()) {
 def runCargoNdkBuild(String target, String sdkDir, String ndkDir, String rustProfile, boolean isWindows, String msysUcrtBin) {
     exec {
         workingDir project.file('../../')
-        // Ensure 16KB page alignment for Android 15+ compatibility and lightweight debug info
-        environment "RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384 -C debuginfo=0"
+        // Ensure 16KB page alignment for Android 15+ compatibility and lightweight debug info.
+        // #419: max-page-size alone aligns LOAD segments but leaves PT_GNU_RELRO ending on a
+        // 4KB/8KB boundary, which is what Android 17's RELRO check reads (app warning dialog).
+        // lld derives the RELRO end from common-page-size, so both must be 16384. This string,
+        // not .cargo/config.toml, is where Android rustflags live: an RUSTFLAGS environment
+        // variable makes cargo ignore [target.*].rustflags entirely, so setting it there would
+        // be inert.
+        environment "RUSTFLAGS", "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 -C debuginfo=0"
         environment "CARGO_INCREMENTAL", "0"
         
         // Auto-detect and use sccache if available
