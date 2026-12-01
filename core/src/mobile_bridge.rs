@@ -1121,8 +1121,11 @@ impl MeshService {
                                                                 let payload = msg.payload.clone();
 
                                                                 eprintln!("[IronCore] [RELAY] Onion relay: forwarding to {}", next_hop_hex);
-                                                                if let Ok(next_hop_bytes) = hex::decode(&next_hop_hex) {
-                                                                    if let Ok(libp2p_pk) = libp2p::identity::ed25519::PublicKey::try_from_bytes(&next_hop_bytes[..32]) {
+                                                                // #459: the next hop arrives in an inbound message, so a short
+                                                                // hex value must be refused rather than sliced - `[..32]`
+                                                                // panicked on anything under 32 bytes and any peer could send it.
+                                                                if let Some(next_hop_key) = crate::identity::keys::ed25519_public_key_from_hex(&next_hop_hex) {
+                                                                    if let Ok(libp2p_pk) = libp2p::identity::ed25519::PublicKey::try_from_bytes(&next_hop_key) {
                                                                         let next_peer_id = libp2p::PeerId::from_public_key(&libp2p::identity::PublicKey::from(libp2p_pk));
 
                                                                         let bridge_clone = swarm_bridge.clone();

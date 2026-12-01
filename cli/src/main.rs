@@ -3402,9 +3402,14 @@ async fn cmd_start(
                                             let next_hop_hex = msg.recipient_id.clone();
                                             let payload = msg.payload.clone();
 
-                                            if let Ok(next_hop_bytes) = hex::decode(&next_hop_hex) {
+                                            // #459: the next hop is peer-supplied, so it is checked
+                                            // before use - the old `[..32]` slice panicked on a short
+                                            // value and any peer could send one.
+                                            if let Some(next_hop_key) =
+                                                scmessenger_core::identity::keys::ed25519_public_key_from_hex(&next_hop_hex)
+                                            {
                                                 // Convert Ed25519 PK to libp2p PeerId
-                                                if let Ok(keypair) = libp2p::identity::ed25519::Keypair::try_from_bytes(&mut next_hop_bytes[..32].to_vec()) {
+                                                if let Ok(keypair) = libp2p::identity::ed25519::Keypair::try_from_bytes(&mut next_hop_key.to_vec()) {
                                                     let next_peer_id = libp2p::PeerId::from_public_key(&keypair.public().into());
 
                                                     tracing::info!("Relaying onion packet from {} to next hop {}", peer_id, next_peer_id);
@@ -4759,8 +4764,11 @@ async fn cmd_relay(
                                     let next_hop_hex = msg.recipient_id.clone();
                                     let payload = msg.payload.clone();
 
-                                    if let Ok(next_hop_bytes) = hex::decode(&next_hop_hex) {
-                                        if let Ok(libp2p_kp) = libp2p::identity::ed25519::Keypair::try_from_bytes(&mut next_hop_bytes[..32].to_vec()) {
+                                    // #459: checked before use, same rule as the chat loop above.
+                                    if let Some(next_hop_key) =
+                                        scmessenger_core::identity::keys::ed25519_public_key_from_hex(&next_hop_hex)
+                                    {
+                                        if let Ok(libp2p_kp) = libp2p::identity::ed25519::Keypair::try_from_bytes(&mut next_hop_key.to_vec()) {
                                             let next_peer_id = libp2p::PeerId::from_public_key(&libp2p::identity::PublicKey::from(libp2p_kp.public()));
 
                                             tracing::info!("Cloud node: forwarding onion packet to {}", next_peer_id);

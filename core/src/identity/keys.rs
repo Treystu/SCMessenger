@@ -16,6 +16,26 @@ const ED25519_FIELD_P_LE: [u8; 32] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
 ];
 
+/// Decode a 32-byte Ed25519 public key from hex, refusing anything that is not
+/// exactly 32 bytes (#459).
+///
+/// Peer-supplied onion routing data addresses the next hop by public-key hex. A
+/// caller that decodes and then slices `bytes[..32]` panics on a short value, and
+/// because that value arrives in an inbound message, any peer can trigger it: the
+/// CLI's two onion forwards and the core's mobile bridge all did exactly that.
+/// This is the single checked entry point they now share, so the length rule
+/// lives in one place instead of being re-derived (and re-forgotten) per caller.
+pub fn ed25519_public_key_from_hex(value: &str) -> Option<[u8; 32]> {
+    let trimmed = value.trim();
+    let bytes = hex::decode(trimmed).ok()?;
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Some(key)
+}
+
 /// Bytewise `a >= b` for two 32-byte little-endian integers.
 fn le_bytes_ge(a: &[u8; 32], b: &[u8; 32]) -> bool {
     for i in (0..32).rev() {
@@ -940,6 +960,28 @@ mod tests {
 
         // All-ff masks to a y far above p.
         assert!(!is_valid_public_key(&hex::encode([0xffu8; 32])));
+    }
+
+    /// #459: the shared next-hop decoder accepts exactly one shape and refuses
+    /// everything else, so no caller needs to slice a peer-supplied buffer.
+    #[test]
+    fn ed25519_public_key_hex_decoder_requires_exactly_32_bytes() {
+        let key = [7u8; 32];
+        let encoded = hex::encode(key);
+        assert_eq!(ed25519_public_key_from_hex(&encoded), Some(key));
+        // The keyspace trap: an identity id is also 64 hex chars, and a 32-byte
+        // blob of any other kind must be refused by the caller's own check, not
+        // silently accepted here.
+        assert_eq!(ed25519_public_key_from_hex("song"), None);
+        assert_eq!(ed25519_public_key_from_hex(""), None);
+        assert_eq!(ed25519_public_key_from_hex(&hex::encode([7u8; 31])), None);
+        assert_eq!(ed25519_public_key_from_hex(&hex::encode([7u8; 33])), None);
+        assert_eq!(ed25519_public_key_from_hex("zz"), None);
+        // Surrounding whitespace is tolerated because log and CLI values carry it.
+        assert_eq!(
+            ed25519_public_key_from_hex(&format!("  {encoded}  ")),
+            Some(key)
+        );
     }
 
     #[test]
