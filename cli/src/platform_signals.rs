@@ -395,6 +395,17 @@ pub(crate) fn interface_signature_changed(previous: &[String], next: &[String]) 
     previous != next
 }
 
+/// Consecutive failed samples after which the macOS source reports itself
+/// dead, so the caller falls back to polling instead of waiting forever on a
+/// notify that will never fire.
+const MACOS_MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
+/// Whether the sampler must give up and report the source dead.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn sample_source_exhausted(consecutive_failures: u32) -> bool {
+    consecutive_failures >= MACOS_MAX_CONSECUTIVE_FAILURES
+}
+
 /// How often the macOS source samples the interface set.
 ///
 /// Two seconds is the cost bound: each sample is one `getifaddrs` call and a
@@ -489,17 +500,38 @@ fn platform_start(notify: &Arc<Notify>, alive: &Arc<AtomicBool>) -> bool {
         .name("scm-macos-ifwatch".to_string())
         .spawn(move || {
             let mut previous = baseline;
+            let mut failures: u32 = 0;
             alive_flag.store(true, Ordering::SeqCst);
             loop {
                 std::thread::sleep(MACOS_INTERFACE_POLL);
-                // A refused snapshot is not a change: keep the last good one so
-                // a transient failure cannot fake a handover.
-                let Some(next) = interface_signature() else {
-                    continue;
-                };
-                if interface_signature_changed(&previous, &next) {
-                    previous = next;
-                    notify.notify_one();
+                match interface_signature() {
+                    Some(next) => {
+                        // A good sample clears the failure run: only a source
+                        // that cannot read at all is dead.
+                        failures = 0;
+                        if interface_signature_changed(&previous, &next) {
+                            previous = next;
+                            notify.notify_one();
+                        }
+                    }
+                    None => {
+                        // A refused snapshot is not a change: keep the last
+                        // good baseline so a transient failure cannot fake a
+                        // handover. A source that never succeeds must not
+                        // leave the monitor waiting on a notify that will not
+                        // come, so after the bound it reports itself dead and
+                        // the caller polls.
+                        failures = failures.saturating_add(1);
+                        if sample_source_exhausted(failures) {
+                            tracing::warn!(
+                                "[DISCOVERY] getifaddrs failed {} times in a row; reporting the source dead so the monitor polls",
+                                failures
+                            );
+                            alive_flag.store(false, Ordering::SeqCst);
+                            notify.notify_one();
+                            return;
+                        }
+                    }
                 }
             }
         });
@@ -602,6 +634,17 @@ mod tests {
         assert!(interface_signature_changed(&baseline, &down));
         // An interface appearing or disappearing is a change.
         assert!(interface_signature_changed(&baseline, &[]));
+    }
+
+    #[test]
+    fn a_sampler_that_never_reads_reports_itself_dead() {
+        // Transient failures keep the source alive; a run that never recovers
+        // must flip `alive` so the caller polls instead of waiting forever.
+        assert!(!sample_source_exhausted(0));
+        assert!(!sample_source_exhausted(1));
+        assert!(!sample_source_exhausted(MACOS_MAX_CONSECUTIVE_FAILURES - 1));
+        assert!(sample_source_exhausted(MACOS_MAX_CONSECUTIVE_FAILURES));
+        assert!(sample_source_exhausted(u32::MAX));
     }
 
     #[cfg(any(windows, target_os = "linux"))]
