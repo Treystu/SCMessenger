@@ -80,6 +80,12 @@ impl SeenIdIndex {
                 index.next_seq = index.next_seq.saturating_add(1);
             }
         }
+        // The legacy set was written under the same bound, but adoption must not
+        // depend on that: a hand-edited or foreign store is trimmed here rather
+        // than loading an unbounded map (#463 review).
+        while index.seen.len() > MAX_SEEN_IDS {
+            index.evict_oldest();
+        }
         index
     }
 
@@ -499,6 +505,24 @@ mod tests {
         assert!(index.seen[&[2u8; 32]] > index.seen[&[1u8; 32]]);
     }
 
+    /// Round 4 condition: adoption enforces the bound instead of importing a
+    /// legacy set of any size.
+    #[test]
+    fn legacy_adoption_enforces_the_bound() {
+        let id = |i: u64| {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&i.to_le_bytes());
+            id
+        };
+        let ids: Vec<[u8; 32]> = (0..(MAX_SEEN_IDS as u64 + 10)).map(id).collect();
+        let index = SeenIdIndex::from_legacy(ids);
+        assert_eq!(index.seen.len(), MAX_SEEN_IDS);
+        assert!(!index.contains(&id(0)), "the ten oldest must be trimmed");
+        assert!(!index.contains(&id(9)));
+        assert!(index.contains(&id(10)));
+        assert!(index.contains(&id(MAX_SEEN_IDS as u64 + 9)));
+    }
+
     /// Round 3 condition: a saturated counter must not make many ids share
     /// `u64::MAX`, which would make one eviction drop them all.
     #[test]
@@ -530,7 +554,10 @@ mod tests {
         backend
             .put(SEEN_IDS_KEY, &bincode::serialize(&legacy).unwrap())
             .unwrap();
-        backend.put(SEEN_INDEX_KEY, b"not bincode").unwrap();
+        // A valid bincode of the WRONG type, so the deserialize surely fails.
+        backend
+            .put(SEEN_INDEX_KEY, &bincode::serialize(&"garbage").unwrap())
+            .unwrap();
 
         let mut inbox = Inbox::persistent(backend.clone());
         assert!(
