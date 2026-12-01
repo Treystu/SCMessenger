@@ -326,6 +326,29 @@ fn is_ledger_exchange_path_failure(error: &request_response::OutboundFailure) ->
     )
 }
 
+/// The `[RX-REG]` line for a registration request that failed in the transport
+/// (#517).
+///
+/// The bridge's `[RX-STALL]` line can only report that a peer did not answer
+/// within the 45 s bound: it never sees the request id the transport created, nor
+/// how the request-response protocol ended. Those two facts live here, so a device
+/// log gets the join key it was missing - the same peer, the id it was waiting on,
+/// and whether the failure was on the path (dial, closed connection, io) rather
+/// than a remote that never replied.
+fn registration_failure_line(
+    peer: &str,
+    request_id: &str,
+    error: &request_response::OutboundFailure,
+) -> String {
+    format!(
+        "[RX-REG] register_identity outcome=failure request_id={} peer={} path_failure={} error={}",
+        request_id,
+        peer,
+        is_ledger_exchange_path_failure(error),
+        error
+    )
+}
+
 /// Returns true if a Multiaddr is suitable for discovery (local or global).
 ///
 /// We exclude:
@@ -6296,14 +6319,33 @@ pub async fn start_swarm_with_config(
                             SwarmEvent::Behaviour(
                                 super::behaviour::IronCoreBehaviourEvent::Registration(
                                     request_response::Event::OutboundFailure {
-                                        request_id, error, ..
+                                        peer, request_id, error, ..
                                     },
                                 ),
                             ) => {
                                 if let Some(reply_tx) =
                                     pending_registration_replies.remove(&request_id)
                                 {
+                                    tracing::warn!(
+                                        "{}",
+                                        registration_failure_line(
+                                            &peer.to_string(),
+                                            &format!("{:?}", request_id),
+                                            &error
+                                        )
+                                    );
                                     let _ = reply_tx.send(Err(error.to_string())).await;
+                                } else {
+                                    // An id we never registered means the failure
+                                    // cannot be attributed to a caller: worth a
+                                    // line, because it means the pending map and
+                                    // the protocol have drifted apart.
+                                    tracing::debug!(
+                                        "[RX-REG] register_identity outcome=failure unattributed=true request_id={:?} peer={} error={}",
+                                        request_id,
+                                        peer,
+                                        error
+                                    );
                                 }
                             }
 
@@ -9884,6 +9926,11 @@ pub async fn start_swarm_with_config(
                                     .registration
                                     .send_request(&peer_id, RegistrationMessage::Register(request));
                                 pending_registration_replies.insert(request_id, reply);
+                                tracing::debug!(
+                                    "[RX-REG] register_identity outcome=sent request_id={:?} peer={}",
+                                    request_id,
+                                    peer_id
+                                );
                             }
                             SwarmCommand::DeregisterIdentity { peer_id, request, reply } => {
                                 if peer_is_blocked(&core_handle, peer_id) {
@@ -10376,11 +10423,28 @@ pub async fn start_swarm_with_config(
                                             }
                                         }
                                     },
-                                    request_response::Event::OutboundFailure { request_id, error, .. } => {
+                                    request_response::Event::OutboundFailure {
+                                        peer, request_id, error, ..
+                                    } => {
                                         if let Some(reply_tx) =
                                             pending_registration_replies.remove(&request_id)
                                         {
+                                            tracing::warn!(
+                                                "{}",
+                                                registration_failure_line(
+                                                    &peer.to_string(),
+                                                    &format!("{:?}", request_id),
+                                                    &error
+                                                )
+                                            );
                                             let _ = reply_tx.send(Err(error.to_string())).await;
+                                        } else {
+                                            tracing::debug!(
+                                                "[RX-REG] register_identity outcome=failure unattributed=true request_id={:?} peer={} error={}",
+                                                request_id,
+                                                peer,
+                                                error
+                                            );
                                         }
                                     }
                                     _ => {}
@@ -12507,6 +12571,35 @@ mod tests {
         assert!(!is_ledger_exchange_path_failure(
             &OutboundFailure::UnsupportedProtocols
         ));
+    }
+
+    /// #517: the stall report names the peer but not the request it is waiting
+    /// on, and the transport is the only place that knows both. The line it
+    /// emits must carry the id, the peer, and whether the failure was on the
+    /// path - a device log is grepped, not read.
+    #[test]
+    fn registration_failure_line_carries_the_join_key_and_the_failure_class() {
+        use libp2p::request_response::OutboundFailure;
+
+        let on_path = registration_failure_line(
+            "12D3KooWpeer",
+            "RequestId(41)",
+            &OutboundFailure::ConnectionClosed,
+        );
+        assert!(on_path.starts_with("[RX-REG] register_identity outcome=failure"));
+        assert!(on_path.contains("request_id=RequestId(41)"));
+        assert!(on_path.contains("peer=12D3KooWpeer"));
+        assert!(on_path.contains("path_failure=true"));
+
+        // A remote that simply never answered is not a path failure: the
+        // distinction is what tells a handover from a silent peer.
+        let timed_out = registration_failure_line(
+            "12D3KooWpeer",
+            "RequestId(42)",
+            &OutboundFailure::Timeout,
+        );
+        assert!(timed_out.contains("path_failure=false"));
+        assert!(timed_out.contains("request_id=RequestId(42)"));
     }
 
     #[test]
