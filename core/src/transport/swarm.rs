@@ -8845,6 +8845,11 @@ pub async fn start_swarm_with_config(
                                     .registration
                                     .send_request(&peer_id, RegistrationMessage::Register(request));
                                 pending_registration_replies.insert(request_id, reply);
+                                tracing::debug!(
+                                    "[RX-REG] registration outcome=sent kind=register request_id={:?} peer={}",
+                                    request_id,
+                                    peer_id
+                                );
                             }
 
                             SwarmCommand::DeregisterIdentity { peer_id, request, reply } => {
