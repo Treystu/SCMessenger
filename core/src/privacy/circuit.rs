@@ -216,14 +216,15 @@ impl FeedbackStore {
     /// built on, which is the opposite of what a reliability update may do.
     /// Returns true when the prior was re-seeded.
     pub fn reseed_prior_without_outcomes(&mut self, peer_id: &str, score: f32) -> bool {
-        match self.posteriors.get(peer_id) {
-            Some(existing) if existing.observations() > 0.0 => false,
-            _ => {
-                self.posteriors
-                    .insert(peer_id.to_string(), ForwardingPosterior::cold_start(score));
-                true
-            }
+        // Ask `has_history` rather than reading `observations()` directly: the same
+        // question, stated once, and independent of that helper's numeric type
+        // (review of the first head, bdd07e33f).
+        if self.has_history(peer_id) {
+            return false;
         }
+        self.posteriors
+            .insert(peer_id.to_string(), ForwardingPosterior::cold_start(score));
+        true
     }
 
     /// Whether this relay has outcomes beyond its prior.
