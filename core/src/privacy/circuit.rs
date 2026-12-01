@@ -134,6 +134,17 @@ pub const DEPTH_INDIFFERENCE_BAND: f64 = 0.02;
 /// the node's "recent realised-depth frequencies".
 pub const DEPTH_HISTORY_WINDOW: usize = 64;
 
+/// Sampling support every indifferent depth keeps, whatever its history.
+///
+/// Not a tuning knob: it is what makes the leak control a sample rather than a
+/// rule (#777). Weighting purely by realised frequency gives every depth a zero
+/// weight while the history is empty, so the first call can only return the
+/// shallowest indifferent depth -- which then records that depth and is the only
+/// one with weight for the next call, forever. One pseudo-count per indifferent
+/// depth keeps every admissible depth reachable, while realised history still
+/// dominates the draw as soon as it exists.
+pub const DEPTH_SAMPLING_PSEUDOCOUNT: usize = 1;
+
 /// Beta posterior over one relay's forwarding outcome.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ForwardingPosterior {
@@ -326,17 +337,16 @@ impl DepthPolicy {
         let shallowest = indifferent.first()?.depth;
 
         // Leak control: sample from this node's own recent realised depths,
-        // restricted to the indifference set. With no history in the set, the
-        // shallowest depth is realised, which is the deterministic case the spec
-        // accepts (a singleton indifference set).
+        // restricted to the indifference set. The pseudo-count keeps every
+        // indifferent depth reachable while the history is empty, so the draw is
+        // uniform across the set instead of pinned to the shallowest member
+        // (#777); the realised-frequency term takes over as soon as it exists.
         let weights: Vec<usize> = indifferent
             .iter()
-            .map(|p| feedback.depth_frequency(p.depth))
+            .map(|p| feedback.depth_frequency(p.depth) + DEPTH_SAMPLING_PSEUDOCOUNT)
             .collect();
         let total: usize = weights.iter().sum();
-        if total == 0 {
-            return Some(shallowest);
-        }
+        debug_assert!(total > 0, "every indifferent depth carries support");
         use rand::Rng;
         let mut ticket = rand::thread_rng().gen_range(0..total);
         for (prediction, weight) in indifferent.iter().zip(weights) {
@@ -1012,6 +1022,39 @@ mod tests {
         // depth 3, which is outside the band, so the shallowest indifferent depth
         // is 2. With no realised-depth history, 2 is what is realised.
         assert_eq!(DepthPolicy::choose(&predictions, 2, &feedback), Some(2));
+    }
+
+    #[test]
+    fn test_depth_sampling_reaches_every_indifferent_depth() {
+        // #777: with an empty history every weight was zero, so choose() returned
+        // the shallowest indifferent depth and record_realized_depth() then seeded
+        // only that depth -- which made it the only weighted member for every
+        // later call. Both members of the set must be reachable, or the leak
+        // control is deterministic and the deeper depth is never realised.
+        let feedback = FeedbackStore::new();
+        let predictions = vec![
+            DepthPrediction {
+                depth: 2,
+                predicted: 0.90,
+                segments: 2,
+            },
+            DepthPrediction {
+                depth: 3,
+                predicted: 0.89,
+                segments: 2,
+            },
+        ];
+        // 0.90 and 0.89 are inside the 2pp indifference band, and both span the
+        // two proven segments, so the set is {2, 3}.
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..256 {
+            seen.insert(DepthPolicy::choose(&predictions, 2, &feedback).unwrap());
+        }
+        assert_eq!(
+            seen.into_iter().collect::<Vec<_>>(),
+            vec![2, 3],
+            "both indifferent depths must be reachable with an empty history"
+        );
     }
 
     #[test]
