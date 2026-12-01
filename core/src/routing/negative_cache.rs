@@ -206,9 +206,23 @@ impl NegativeCache {
         }
     }
 
-    /// Create with default settings (10 minute TTL, 10000 max entries)
+    /// Create with default settings (10000 max entries).
+    ///
+    /// The TTL is DERIVED from the longest route lifetime, never chosen beside it
+    /// (#691). This cache used to hold evidence for 600 s while `adaptive_ttl`
+    /// granted routes up to 7200 s, so for up to 6600 s a route whose next hop was
+    /// observed unreachable stayed valid and selectable: the evidence that
+    /// condemned it had expired, the route had not. One constant now defines the
+    /// pair, and the test below fails if they ever diverge again.
+    ///
+    /// Cost, stated: a negative entry lives longer, so the 10000-entry bound is
+    /// reached sooner under heavy churn. Memory stays bounded by `max_entries`;
+    /// the alternative was a route that ignores live evidence against its next hop.
     pub fn with_defaults() -> Self {
-        Self::new(Duration::from_secs(600), 10000)
+        Self::new(
+            Duration::from_secs(crate::routing::adaptive_ttl::ROUTE_MAX_TTL_SECS),
+            10000,
+        )
     }
 
     /// Check if we recently confirmed this peer is unreachable
@@ -389,6 +403,19 @@ impl Default for NegativeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_ttl_outlives_the_longest_route() {
+        // #691: negative evidence must not expire before the route it condemns.
+        // Both sides read one constant now, so this cannot be true by accident.
+        let cache = NegativeCache::with_defaults();
+        assert!(
+            cache.default_ttl
+                >= Duration::from_secs(crate::routing::adaptive_ttl::ROUTE_MAX_TTL_SECS),
+            "negative evidence {:?} expires before the longest route",
+            cache.default_ttl
+        );
+    }
 
     #[test]
     fn test_bloom_filter_basic() {

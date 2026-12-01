@@ -13,6 +13,17 @@
 use std::collections::HashMap;
 use web_time::{Duration, Instant};
 
+/// Longest TTL any route can be granted (#691).
+///
+/// This is the single source of truth for the route lifetime. Negative evidence
+/// about a next hop must outlive every route that could depend on it, so
+/// `negative_cache` derives its default TTL from this constant instead of
+/// declaring its own. The pair used to be 600 s of negative evidence against
+/// routes that live 7200 s, leaving a route whose next hop was observed
+/// unreachable valid and selectable for up to 6600 s after the evidence that
+/// condemned it expired.
+pub const ROUTE_MAX_TTL_SECS: u64 = 7200;
+
 /// Activity history for a peer
 #[derive(Debug, Clone)]
 pub struct ActivityHistory {
@@ -96,9 +107,9 @@ impl AdaptiveTTLManager {
     /// Create with default settings
     pub fn with_defaults() -> Self {
         Self::new(
-            Duration::from_secs(1800), // 30 minutes base
-            Duration::from_secs(7200), // 2 hours max
-            Duration::from_secs(3600), // 1 hour half-life
+            Duration::from_secs(1800),                     // 30 minutes base
+            Duration::from_secs(ROUTE_MAX_TTL_SECS),       // 2 hours max
+            Duration::from_secs(3600),                     // 1 hour half-life
         )
     }
 
