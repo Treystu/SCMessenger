@@ -39,6 +39,32 @@ ignore = [
     # maintained clock crate (time or jiff) is the tracked follow-up. Remove
     # this line when that migration lands.
     "RUSTSEC-2026-0543",
+    # RUSTSEC-2026-0620 (2026-11-29): scalar-multiplication arithmetic bug in
+    # the AVX-512 backend of curve25519-dalek, advisory range 1.1.0-5.0.0.
+    # The advisory's own solution line is "Upgrade to >=5.1.0". Two chains
+    # were in the lock; both are accounted for, and this entry covers only the
+    # residual 4.x one:
+    #   * 5.x chain - CURED, not ignored: curve25519-dalek 5.0.0 -> 5.1.0 in
+    #     Cargo.lock (requirement is ^5.0.0 via ed25519-dalek 3.0.0 and
+    #     x25519-dalek 3.0.0, so the patch bumps inside the requirement).
+    #   * 4.x chain - residual. curve25519-dalek 4.1.3 is pulled by
+    #     ed25519-dalek 2.2.0, x25519-dalek 2.0.1 and snow 0.10.0 (via
+    #     libp2p-noise). No patched 4.x release exists: 4.2.0 is the newest
+    #     4.x and it is YANKED, so there is no safe upgrade to take. Moving
+    #     this chain to the 5.1.0 line means upgrading ed25519-dalek 2->3,
+    #     x25519-dalek 2->3 and snow together - a major crypto dependency
+    #     migration, not a lockfile bump.
+    # Non-applicability, from the advisory's own "Who Is Affected" and
+    # "Workaround" tables: for 4.0.0-4.1.3 the AVX-512 backend is reachable
+    # only when compiled with NIGHTLY on a CPU exposing avx512ifma+avx512vl
+    # (runtime backend selection). This workspace pins the stable toolchain
+    # (rust-toolchain.toml: channel = "1.99.0", CI image cimg/rust:1.99.0) and
+    # sets no curve25519_dalek_backend cfg, no AVX-512 target features and no
+    # -C target-cpu=native anywhere. The affected backend therefore cannot be
+    # selected in any SCMessenger build. The 5.1.0 bump above is the cure
+    # where a cure exists; this entry is the disclosed residual where none
+    # does. Remove this line when the 4.x chain migrates to the 5.1.0 line.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
