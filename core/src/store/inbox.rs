@@ -47,8 +47,9 @@ fn deserialize_received_message(data: &[u8]) -> Result<ReceivedMessage, bincode:
 const MAX_SEEN_IDS: usize = 50_000;
 
 const SEEN_IDS_KEY: &[u8] = b"inbox_seen_ids";
-/// Insertion order of [`SEEN_IDS_KEY`], oldest first, so eviction is by age.
-const SEEN_ORDER_KEY: &[u8] = b"inbox_seen_order";
+/// The dedupe index: the seen set plus its insertion order, persisted as ONE
+/// value so the two can never disagree across a crash (#463 review).
+const SEEN_INDEX_KEY: &[u8] = b"inbox_seen_index";
 
 /// Drop the oldest hashes until `order` is within `max`, returning the evicted
 /// hashes so the caller can remove them from the set (#463).
@@ -64,6 +65,45 @@ fn trim_seen_order(order: &mut Vec<[u8; 32]>, max: usize) -> Vec<[u8; 32]> {
     }
     let excess = order.len() - max;
     order.drain(..excess).collect()
+}
+
+/// Bounded dedupe state: the set answers `is_duplicate`, the order decides what
+/// eviction drops. Both live in one persisted value.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SeenIdIndex {
+    ids: FxHashSet<[u8; 32]>,
+    order: Vec<[u8; 32]>,
+}
+
+impl SeenIdIndex {
+    /// Repair a value whose two halves disagree (truncated write, hand-edited
+    /// store, or an order seeded from a legacy set): the order ends up holding
+    /// exactly the ids, once each, oldest first as far as the record knows. No
+    /// id is ever dropped in favour of a stale order entry, and no id present in
+    /// the set is forgotten, so a damaged index degrades to "some unknown age",
+    /// never to "recent id gone".
+    fn reconcile(&mut self) {
+        let mut kept = FxHashSet::default();
+        self.order.retain(|h| self.ids.contains(h) && kept.insert(*h));
+        for id in self.ids.iter() {
+            if !kept.contains(id) {
+                self.order.push(*id);
+            }
+        }
+    }
+
+    /// Record an id. Returns false when it was already present; evicts
+    /// oldest-first once the bound is exceeded.
+    fn insert(&mut self, hash: [u8; 32]) -> bool {
+        if !self.ids.insert(hash) {
+            return false;
+        }
+        self.order.push(hash);
+        for evicted in trim_seen_order(&mut self.order, MAX_SEEN_IDS) {
+            self.ids.remove(&evicted);
+        }
+        true
+    }
 }
 const MESSAGES_PREFIX: &[u8] = b"inbox_msg_";
 
@@ -161,6 +201,16 @@ impl Inbox {
         match &self.backend {
             InboxBackend::Memory { seen_ids, .. } => seen_ids.contains(&hash),
             InboxBackend::Persistent(db) => {
+                // Read the same value `receive` writes, falling back to the
+                // legacy set for a store written before the index existed.
+                if let Ok(Some(bytes)) = db.get(SEEN_INDEX_KEY) {
+                    if let Ok(index) = bincode::deserialize::<SeenIdIndex>(&bytes) {
+                        return index.ids.contains(&hash);
+                    }
+                    // An unreadable index must not read as "never seen": fall
+                    // through to the legacy key and then to the durable message
+                    // records below rather than answering from a broken value.
+                }
                 if let Ok(Some(bytes)) = db.get(SEEN_IDS_KEY) {
                     if let Ok(seen_ids) = bincode::deserialize::<FxHashSet<[u8; 32]>>(&bytes) {
                         return seen_ids.contains(&hash);
@@ -207,45 +257,36 @@ impl Inbox {
                 true // New message
             }
             InboxBackend::Persistent(db) => {
-                // Load seen IDs
-                let mut seen_ids: FxHashSet<[u8; 32]> = db
-                    .get(SEEN_IDS_KEY)
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| bincode::deserialize(&bytes).ok())
-                    .unwrap_or_default();
-
-                if seen_ids.contains(&hash) {
+                // One value: the set and its order cannot disagree across a
+                // crash, and every insert keeps both invariants (#463 review).
+                let mut index: SeenIdIndex = match db.get(SEEN_INDEX_KEY).ok().flatten() {
+                    Some(bytes) => bincode::deserialize(&bytes).unwrap_or_default(),
+                    None => {
+                        // A store written before the index existed keeps its set
+                        // under the legacy key: adopt it once, with the order
+                        // seeded from the set (arbitrary once, exact after).
+                        let ids: FxHashSet<[u8; 32]> = db
+                            .get(SEEN_IDS_KEY)
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| bincode::deserialize(&bytes).ok())
+                            .unwrap_or_default();
+                        SeenIdIndex {
+                            order: ids.iter().copied().collect(),
+                            ids,
+                        }
+                    }
+                };
+                // Cheap invariant check: a healthy index is repaired without the
+                // O(n) walk, so this costs one comparison per received message.
+                if index.order.len() != index.ids.len() {
+                    index.reconcile();
+                }
+                if !index.insert(hash) {
                     return false; // Duplicate
                 }
-
-                // Insertion order, so eviction is oldest-first (#463).
-                let mut seen_order: Vec<[u8; 32]> = db
-                    .get(SEEN_ORDER_KEY)
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| bincode::deserialize(&bytes).ok())
-                    .unwrap_or_default();
-                // A store written before the order existed has a set but no
-                // order: seed it once from the set so the bound applies from the
-                // next insert on. The seed order is arbitrary but bounded, which
-                // is what the old eviction was; every insert after it is exact.
-                if seen_order.is_empty() && !seen_ids.is_empty() {
-                    seen_order.extend(seen_ids.iter().copied());
-                }
-
-                // Add to seen set and to the order, then evict by age.
-                seen_ids.insert(hash);
-                seen_order.push(hash);
-                for evicted in trim_seen_order(&mut seen_order, MAX_SEEN_IDS) {
-                    seen_ids.remove(&evicted);
-                }
-
-                if let Ok(bytes) = bincode::serialize(&seen_ids) {
-                    let _ = db.put(SEEN_IDS_KEY, &bytes);
-                }
-                if let Ok(bytes) = bincode::serialize(&seen_order) {
-                    let _ = db.put(SEEN_ORDER_KEY, &bytes);
+                if let Ok(bytes) = bincode::serialize(&index) {
+                    let _ = db.put(SEEN_INDEX_KEY, &bytes);
                 }
 
                 // Store message
@@ -423,6 +464,35 @@ mod tests {
                 .as_secs(),
             sender_public_key_hex: None,
         }
+    }
+
+    /// #463 review: a damaged index is repaired in both directions - a stale
+    /// order entry is dropped, a duplicated entry is dropped, and an id that the
+    /// set holds but the order forgot is given the newest position rather than
+    /// being stranded in the set forever.
+    #[test]
+    fn seen_index_reconciles_divergence() {
+        let mut index = SeenIdIndex::default();
+        index.ids.insert([1u8; 32]);
+        index.ids.insert([2u8; 32]);
+        // 3 is not in the set, 2 appears twice, and 1 is missing from the order.
+        index.order = vec![[2u8; 32], [3u8; 32], [2u8; 32]];
+        index.reconcile();
+        assert_eq!(index.order, vec![[2u8; 32], [1u8; 32]]);
+        assert!(index.ids.contains(&[1u8; 32]));
+        assert!(index.ids.contains(&[2u8; 32]));
+        assert_eq!(index.order.len(), index.ids.len());
+    }
+
+    /// Insert is both the dedupe answer and the eviction point.
+    #[test]
+    fn seen_index_insert_rejects_duplicates_and_keeps_order() {
+        let mut index = SeenIdIndex::default();
+        assert!(index.insert([1u8; 32]));
+        assert!(index.insert([2u8; 32]));
+        assert!(!index.insert([1u8; 32]));
+        assert_eq!(index.order, vec![[1u8; 32], [2u8; 32]]);
+        assert_eq!(index.ids.len(), 2);
     }
 
     /// #463: eviction drops the OLDEST ids, never a recent one, and the set is
