@@ -1215,10 +1215,42 @@ open class MeshRepository(
      */
     fun initializeRepository() {
         try {
+            enforceStartupRetention()
             startStorageMaintenance()
             Timber.i("Repository background initialization completed")
         } catch (e: Exception) {
             Timber.w(e, "Repository background initialization failed")
+        }
+    }
+
+    /**
+     * P0_SECURITY_001: bounded retention enforcement, once per process start.
+     *
+     * Moved here out of `initializeManagers()` (#492): that path runs
+     * synchronously from the constructor, possibly on the main thread, and this
+     * walk can take seconds on a large history store. Called from
+     * [initializeRepository], which its callers already run on a background
+     * thread for exactly this reason. Idempotent: the periodic maintenance loop
+     * enforces the same bound every 15 minutes, so a skipped or failed startup
+     * pass is not a correctness gap.
+     */
+    private fun enforceStartupRetention() {
+        try {
+            val prunedByAge = historyManager?.pruneBefore(
+                (System.currentTimeMillis() / 1000 - 90L * 24 * 3600).toULong()
+            )
+            if (prunedByAge != null && prunedByAge > 0u) {
+                Timber.i("P0_SECURITY_001: Pruned $prunedByAge messages older than 90 days at startup")
+            }
+            val count = historyManager?.count() ?: 0u
+            if (count > 50_000u) {
+                val prunedByCap = historyManager?.enforceRetention(50_000u)
+                if (prunedByCap != null && prunedByCap > 0u) {
+                    Timber.i("P0_SECURITY_001: Pruned $prunedByCap messages exceeding 50k cap at startup")
+                }
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "P0_SECURITY_001: Retention enforcement at startup failed")
         }
     }
 
@@ -1263,27 +1295,13 @@ open class MeshRepository(
             // Initialize Data Managers
             settingsManager = uniffi.api.MeshSettingsManager(storagePath)
             historyManager = uniffi.api.HistoryManager(storagePath)
-            // P0_SECURITY_001: Bounded retention enforcement at startup.
-            // Prune messages older than 90 days and enforce a 50k message cap.
-            // The periodic maintenance loop (startStorageMaintenance) also enforces this
-            // every 15 minutes, but we run it at init for immediate cleanup.
-            try {
-                val prunedByAge = historyManager?.pruneBefore(
-                    (System.currentTimeMillis() / 1000 - 90L * 24 * 3600).toULong()
-                )
-                if (prunedByAge != null && prunedByAge > 0u) {
-                    Timber.i("P0_SECURITY_001: Pruned $prunedByAge messages older than 90 days at startup")
-                }
-                val count = historyManager?.count() ?: 0u
-                if (count > 50_000u) {
-                    val prunedByCap = historyManager?.enforceRetention(50_000u)
-                    if (prunedByCap != null && prunedByCap > 0u) {
-                        Timber.i("P0_SECURITY_001: Pruned $prunedByCap messages exceeding 50k cap at startup")
-                    }
-                }
-            } catch (e: Exception) {
-                Timber.w(e, "P0_SECURITY_001: Retention enforcement at startup failed")
-            }
+            // P0_SECURITY_001 retention (90-day prune + 50k cap) deliberately
+            // does NOT run here. This function is synchronous and runs from the
+            // constructor, on whichever thread first injects the repository
+            // (Hilt), which can be the main thread; the prune walks the whole
+            // history store, so on a large store it is seconds of sled I/O in
+            // Activity.onCreate() (#492). It runs once from
+            // initializeRepository(), the documented background entry point.
             contactManager = uniffi.api.ContactManager(storagePath)
             ledgerManager = uniffi.api.LedgerManager(storagePath)
             autoAdjustEngine = meshService?.getAutoAdjustEngine() ?: uniffi.api.AutoAdjustEngine()
