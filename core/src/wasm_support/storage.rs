@@ -92,14 +92,28 @@ impl WasmStore {
     ) -> Result<bool, StorageError> {
         let data_len = data.len();
 
+        // A message that cannot fit even an empty store is refused BEFORE any
+        // eviction: emptying the store to discover that would destroy entries
+        // that were never in the way (#464 review).
+        if data_len > self.config.max_total_bytes {
+            return Err(StorageError::StoreFull);
+        }
+
+        // Replace in place first: a duplicate id frees its own bytes, so updating
+        // a stored message never evicts an innocent neighbour to make room.
+        let replaced = self.messages.write().remove(&message_id).is_some();
+        if replaced {
+            self.access_order.write().retain(|id| *id != message_id);
+        }
+
         // Evict until the new message actually fits (#464). The old code evicted
         // at most once and then stored anyway, so the byte cap was only approached:
         // a store holding 900 of 1000 bytes accepted a 200-byte message after one
         // 10-byte eviction, and every further insert grew it past its own bound.
         while self.should_evict(data_len) {
             if self.messages.read().is_empty() {
-                // Nothing left to evict, so this message alone is larger than the
-                // cap. Refuse it instead of silently exceeding the bound.
+                // Reachable when the count cap itself is zero: refuse rather than
+                // exceed a cap that cannot hold anything.
                 return Err(StorageError::StoreFull);
             }
             self.evict_if_needed()?;
@@ -116,17 +130,10 @@ impl WasmStore {
             access_count: 0,
         };
 
-        let mut messages = self.messages.write();
-        let is_new = !messages.contains_key(&message_id);
+        self.messages.write().insert(message_id, entry);
+        self.access_order.write().push_back(message_id);
 
-        messages.insert(message_id, entry);
-
-        let mut access_order = self.access_order.write();
-        if is_new {
-            access_order.push_back(message_id);
-        }
-
-        Ok(is_new)
+        Ok(!replaced)
     }
 
     /// Get a message by ID
@@ -425,6 +432,39 @@ mod tests {
             assert!(!store.contains(&[i; 16]), "id {i} should have been evicted");
         }
         assert!(store.contains(&[5u8; 16]));
+    }
+
+    /// #464 review: a duplicate id is replaced in place, so it frees its own
+    /// bytes and never evicts a neighbour - the byte cap and the count cap are
+    /// each tested, because the count cap is what the one-eviction path was
+    /// written for.
+    #[test]
+    fn duplicate_insert_replaces_in_place() {
+        let byte_capped = WasmStore::new(WasmStoreConfig {
+            max_messages: 10,
+            max_total_bytes: 100,
+            eviction_strategy: EvictionStrategy::LRU,
+        });
+        byte_capped.insert([1u8; 16], vec![0; 60], 100).unwrap();
+        byte_capped.insert([2u8; 16], vec![0; 30], 100).unwrap();
+        // Replacing id 1 with a 60-byte payload fits exactly (60 + 30) and must
+        // not evict id 2 to make room for itself.
+        assert!(!byte_capped.insert([1u8; 16], vec![1; 60], 100).unwrap());
+        assert!(byte_capped.contains(&[2u8; 16]));
+        assert_eq!(byte_capped.len(), 2);
+        assert_eq!(byte_capped.total_bytes(), 90);
+
+        let count_capped = WasmStore::new(WasmStoreConfig {
+            max_messages: 2,
+            max_total_bytes: 1000,
+            eviction_strategy: EvictionStrategy::LRU,
+        });
+        count_capped.insert([1u8; 16], vec![0; 10], 100).unwrap();
+        count_capped.insert([2u8; 16], vec![0; 10], 100).unwrap();
+        // At the count cap, updating id 1 must not evict id 2.
+        assert!(!count_capped.insert([1u8; 16], vec![0; 20], 100).unwrap());
+        assert!(count_capped.contains(&[2u8; 16]));
+        assert_eq!(count_capped.len(), 2);
     }
 
     /// #464: a message larger than the whole cap is refused, and it does not
