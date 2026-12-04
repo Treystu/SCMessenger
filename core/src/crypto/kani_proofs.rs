@@ -95,7 +95,9 @@ mod proofs {
     #[kani::proof]
     fn nonce_length_invariant() {
         let nonce: [u8; 24] = kani::any();
-        let xnonce = chacha20poly1305::XNonce::from_slice(&nonce);
+        let xnonce_arr =
+            <[u8; 24]>::try_from(&(&nonce)[..]).expect("xnonce: nonce is a 24-byte array");
+        let xnonce = &chacha20poly1305::XNonce::from(xnonce_arr);
         assert_eq!(xnonce.len(), 24);
     }
 

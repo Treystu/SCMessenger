@@ -94,7 +94,7 @@ impl BeaconBuilder {
         };
 
         // Encrypt the payload using XChaCha20-Poly1305
-        let cipher = XChaCha20Poly1305::new(self.group_key.as_ref().into());
+        let cipher = XChaCha20Poly1305::new((&self.group_key).into());
 
         // Construct nonce deterministically from epoch and group_key
         let mut nonce_bytes = [0u8; 24];
@@ -107,7 +107,9 @@ impl BeaconBuilder {
         let hash = hasher.finalize();
         nonce_bytes[4..24].copy_from_slice(&hash.as_bytes()[0..20]);
 
-        let nonce = chacha20poly1305::XNonce::from_slice(&nonce_bytes);
+        let nonce_arr =
+            <[u8; 24]>::try_from(&(&nonce_bytes)[..]).expect("nonce: nonce is a 24-byte array");
+        let nonce = &chacha20poly1305::XNonce::from(nonce_arr);
 
         let plaintext = payload.to_bytes();
         let payload_struct = Payload {
