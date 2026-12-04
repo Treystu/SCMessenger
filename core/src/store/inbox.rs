@@ -8,6 +8,7 @@ use crate::store::storage::StorageManager;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +48,7 @@ fn deserialize_received_message(data: &[u8]) -> Result<ReceivedMessage, bincode:
 const MAX_SEEN_IDS: usize = 50_000;
 
 const SEEN_IDS_KEY: &[u8] = b"inbox_seen_ids";
+const SEEN_ORDER_KEY: &[u8] = b"inbox_seen_order";
 const MESSAGES_PREFIX: &[u8] = b"inbox_msg_";
 
 /// A received message record
@@ -78,11 +80,46 @@ fn default_version() -> u8 {
     1
 }
 
+/// Remember a message-id hash, keeping the eviction order oldest-first.
+///
+/// Returns `false` when the hash was already present (a duplicate). When the
+/// set is at `max_seen`, the oldest remembered hash is evicted, so a live
+/// message ID keeps its replay record for the whole window. Iteration order of
+/// a hash set is arbitrary, so the order list -- not the set -- decides the
+/// victim. A set written before the order list existed is seeded from the set
+/// by the caller; only that first eviction after an upgrade is arbitrary.
+fn remember_seen_id(
+    seen_ids: &mut FxHashSet<[u8; 32]>,
+    seen_order: &mut VecDeque<[u8; 32]>,
+    hash: [u8; 32],
+    max_seen: usize,
+) -> bool {
+    if seen_ids.contains(&hash) {
+        return false;
+    }
+    seen_ids.insert(hash);
+    seen_order.push_back(hash);
+
+    // Bounded: the loop can run at most once per recorded order entry, so a
+    // stale entry that is no longer in the set cannot spin here.
+    let mut remaining = seen_order.len().saturating_add(1);
+    while seen_ids.len() > max_seen && remaining > 0 {
+        remaining -= 1;
+        match seen_order.pop_front() {
+            Some(oldest) => {
+                seen_ids.remove(&oldest);
+            }
+            None => break,
+        }
+    }
+    true
+}
+
 /// Storage backend for inbox
 enum InboxBackend {
     Memory {
         seen_ids: FxHashSet<[u8; 32]>,
-        seen_order: Vec<[u8; 32]>,
+        seen_order: VecDeque<[u8; 32]>,
         messages: HashMap<String, Vec<ReceivedMessage>>,
         total: usize,
     },
@@ -101,7 +138,7 @@ impl Inbox {
         Self {
             backend: InboxBackend::Memory {
                 seen_ids: FxHashSet::default(),
-                seen_order: Vec::new(),
+                seen_order: VecDeque::new(),
                 messages: HashMap::new(),
                 total: 0,
             },
@@ -163,20 +200,9 @@ impl Inbox {
                 messages,
                 total,
             } => {
-                if seen_ids.contains(&hash) {
+                // Track for dedup; the oldest ID is the only one evicted.
+                if !remember_seen_id(seen_ids, seen_order, hash, MAX_SEEN_IDS) {
                     return false; // Duplicate
-                }
-
-                // Track for dedup
-                seen_ids.insert(hash);
-                seen_order.push(hash);
-
-                // Evict old IDs if at capacity
-                while seen_ids.len() > MAX_SEEN_IDS {
-                    if let Some(old_hash) = seen_order.first().cloned() {
-                        seen_order.remove(0);
-                        seen_ids.remove(&old_hash);
-                    }
                 }
 
                 // Store message
@@ -197,24 +223,28 @@ impl Inbox {
                     .and_then(|bytes| bincode::deserialize(&bytes).ok())
                     .unwrap_or_default();
 
-                if seen_ids.contains(&hash) {
-                    return false; // Duplicate
+                // The order list records which IDs are oldest. A store written
+                // before it existed is seeded from the set once, so eviction is
+                // oldest-first from then on instead of arbitrary.
+                let mut seen_order: VecDeque<[u8; 32]> = db
+                    .get(SEEN_ORDER_KEY)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| bincode::deserialize(&bytes).ok())
+                    .unwrap_or_default();
+                if seen_order.is_empty() && !seen_ids.is_empty() {
+                    seen_order.extend(seen_ids.iter().copied());
                 }
 
-                // Add to seen set
-                seen_ids.insert(hash);
-
-                // Evict if needed (simple approach: keep most recent)
-                if seen_ids.len() > MAX_SEEN_IDS {
-                    // In a real impl, we'd track order. For now, just clear oldest randomly
-                    let to_remove: Vec<_> = seen_ids.iter().take(1000).cloned().collect();
-                    for h in to_remove {
-                        seen_ids.remove(&h);
-                    }
+                if !remember_seen_id(&mut seen_ids, &mut seen_order, hash, MAX_SEEN_IDS) {
+                    return false; // Duplicate
                 }
 
                 if let Ok(bytes) = bincode::serialize(&seen_ids) {
                     let _ = db.put(SEEN_IDS_KEY, &bytes);
+                }
+                if let Ok(bytes) = bincode::serialize(&seen_order) {
+                    let _ = db.put(SEEN_ORDER_KEY, &bytes);
                 }
 
                 // Store message
@@ -589,5 +619,85 @@ mod tests {
         // Duplicate should not increase count
         assert!(!inbox.receive(make_received("msg1", "alice", "duplicate")));
         assert_eq!(inbox.get_inbox_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod dedup_order_tests {
+    use super::*;
+    use crate::store::backend::MemoryStorage;
+
+    fn received(id: &str) -> ReceivedMessage {
+        ReceivedMessage {
+            version: 1,
+            message_id: id.to_string(),
+            sender_id: "sender".to_string(),
+            payload: vec![1, 2, 3],
+            received_at: 1_700_000_000,
+            sender_public_key_hex: None,
+        }
+    }
+
+    /// At the cap, the oldest remembered ID is the only one evicted. The old
+    /// persistent path removed a thousand arbitrary hashes, so a live ID could
+    /// lose its replay record while a stale one survived.
+    #[test]
+    fn eviction_is_oldest_first_not_arbitrary() {
+        let mut seen_ids = FxHashSet::default();
+        let mut seen_order = VecDeque::new();
+        let hash = |byte: u8| [byte; 32];
+
+        for byte in 0..3u8 {
+            assert!(remember_seen_id(&mut seen_ids, &mut seen_order, hash(byte), 3));
+        }
+        assert!(remember_seen_id(&mut seen_ids, &mut seen_order, hash(3), 3));
+
+        assert_eq!(seen_ids.len(), 3);
+        assert!(!seen_ids.contains(&hash(0)), "the oldest ID is the victim");
+        assert!(seen_ids.contains(&hash(3)), "the newest ID survives");
+        assert!(
+            !remember_seen_id(&mut seen_ids, &mut seen_order, hash(3), 3),
+            "a duplicate is still rejected"
+        );
+    }
+
+    /// The order list is persisted, so a reopen keeps evicting oldest-first
+    /// and the dedup window survives the restart.
+    #[test]
+    fn persistent_order_survives_a_reopen() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryStorage::new());
+        {
+            let mut inbox = Inbox::persistent(backend.clone());
+            for id in ["m0", "m1", "m2"] {
+                assert!(inbox.receive(received(id)));
+            }
+        }
+
+        let reopened = Inbox::persistent(backend);
+        assert!(reopened.is_duplicate("m0"));
+        assert!(reopened.is_duplicate("m2"));
+    }
+
+    /// A set written before the order list existed is seeded, not ignored: the
+    /// next eviction keeps the cap rather than growing the set.
+    #[test]
+    fn legacy_seen_id_set_is_seeded_into_the_order_list() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryStorage::new());
+        let mut legacy = FxHashSet::default();
+        legacy.insert([1u8; 32]);
+        legacy.insert([2u8; 32]);
+        backend
+            .put(SEEN_IDS_KEY, &bincode::serialize(&legacy).expect("legacy set"))
+            .expect("legacy set written");
+
+        let mut inbox = Inbox::persistent(backend.clone());
+        assert!(inbox.receive(received("fresh")));
+
+        let stored: FxHashSet<[u8; 32]> = bincode::deserialize(
+            &backend.get(SEEN_IDS_KEY).expect("read").expect("present"),
+        )
+        .expect("set decodes");
+        assert_eq!(stored.len(), 3);
+        assert!(inbox.is_duplicate("fresh"));
     }
 }
