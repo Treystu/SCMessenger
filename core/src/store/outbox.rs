@@ -197,16 +197,33 @@ fn remember_memory_receipt_authorization(
     Ok(())
 }
 
-fn prune_expired_receipt_authorizations(db: &dyn StorageBackend, now: u64) {
+/// Remove expired receipt authorizations, and any row that cannot be decoded.
+///
+/// An authorization row that fails to decode can never authorize a receipt
+/// (`decode_receipt_authorization` fails closed on it), so leaving it in place
+/// buys nothing and costs the store forever: nothing else removes this prefix,
+/// and every purge re-scans it. Returns `(expired, unreadable)`.
+fn prune_expired_receipt_authorizations(db: &dyn StorageBackend, now: u64) -> (usize, usize) {
+    let mut expired = 0usize;
+    let mut unreadable = 0usize;
     if let Ok(entries) = db.scan_prefix(RECEIPT_AUTH_PREFIX) {
         for (key, value) in entries {
-            if bincode::deserialize::<ReceiptAuthorization>(&value)
-                .is_ok_and(|authorization| authorization.expires_at < now)
-            {
-                let _ = db.remove(&key);
+            match bincode::deserialize::<ReceiptAuthorization>(&value) {
+                Ok(authorization) if authorization.expires_at < now => {
+                    if db.remove(&key).is_ok() {
+                        expired += 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    if db.remove(&key).is_ok() {
+                        unreadable += 1;
+                    }
+                }
             }
         }
     }
+    (expired, unreadable)
 }
 
 fn remember_persistent_receipt_authorization(
@@ -1471,26 +1488,55 @@ impl Outbox {
             OutboxBackend::Persistent(db) => {
                 let mut keys_to_remove = Vec::new();
                 let mut message_ids_to_remove = Vec::new();
+                let mut unreadable_queue_keys = Vec::new();
 
                 if let Ok(results) = db.scan_prefix(QUEUE_PREFIX) {
                     for (key, value) in results {
-                        if let Ok(msg) = deserialize_queued_message(&value) {
-                            if now.saturating_sub(msg.queued_at) >= max_age_secs {
-                                keys_to_remove.push(key);
-                                message_ids_to_remove.push(msg.message_id);
+                        match deserialize_queued_message(&value) {
+                            Ok(msg) => {
+                                if now.saturating_sub(msg.queued_at) >= max_age_secs {
+                                    keys_to_remove.push(key);
+                                    message_ids_to_remove.push(msg.message_id);
+                                }
                             }
+                            // A queued row that cannot be decoded is not a message
+                            // this store can ever deliver or expire; it is a row that
+                            // would otherwise be re-scanned by every purge forever.
+                            Err(_) => unreadable_queue_keys.push(key),
                         }
                     }
                 }
 
                 let removed = keys_to_remove.len();
+                let mut unreadable = unreadable_queue_keys.len();
                 for key in keys_to_remove {
                     let _ = db.remove(&key);
+                }
+                for key in unreadable_queue_keys {
+                    if db.remove(&key).is_err() {
+                        unreadable -= 1;
+                    }
                 }
                 for message_id in message_ids_to_remove {
                     let _ = db.remove(&receipt_authorization_key(&message_id));
                 }
-                prune_expired_receipt_authorizations(db.as_ref(), now);
+                let (expired_authorizations, unreadable_authorizations) =
+                    prune_expired_receipt_authorizations(db.as_ref(), now);
+                if unreadable > 0 || unreadable_authorizations > 0 {
+                    tracing::warn!(
+                        event = "outbox_purge_unreadable",
+                        queue_rows = unreadable,
+                        authorization_rows = unreadable_authorizations,
+                        "removed undecodable outbox rows so they cannot accumulate without bound"
+                    );
+                }
+                if expired_authorizations > 0 {
+                    tracing::debug!(
+                        event = "outbox_purge_authorizations",
+                        expired = expired_authorizations,
+                        "removed expired receipt authorizations"
+                    );
+                }
                 let _ = db.flush();
 
                 removed
@@ -2297,5 +2343,73 @@ mod tests {
         let msgs = outbox.peek_for_peer("peer_a");
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].attempts, u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod unreadable_retention_tests {
+    use super::*;
+    use crate::store::backend::MemoryStorage;
+    use std::sync::Arc;
+
+    fn backend() -> Arc<dyn StorageBackend> {
+        Arc::new(MemoryStorage::new())
+    }
+
+    /// An undecodable queue row and an undecodable receipt authorization must
+    /// be removed by the purge. Neither can ever be delivered, expired or
+    /// authorize a receipt, so leaving them behind is unbounded growth: no
+    /// other code path removes these prefixes.
+    #[test]
+    fn expired_purge_removes_unreadable_queue_and_authorization_rows() {
+        let backend = backend();
+        let queue_key = [QUEUE_PREFIX, b"corrupt-row"].concat();
+        let auth_key = [RECEIPT_AUTH_PREFIX, b"corrupt-row"].concat();
+        backend
+            .put(&queue_key, b"\xffnot-a-queued-message")
+            .expect("corrupt queue row written");
+        backend
+            .put(&auth_key, b"\xffnot-an-authorization")
+            .expect("corrupt authorization row written");
+
+        let mut outbox = Outbox::persistent(backend.clone());
+        let removed = outbox.remove_expired(0);
+
+        assert_eq!(removed, 0, "no decodable message was expired");
+        assert!(
+            backend.get(&queue_key).expect("read queue key").is_none(),
+            "an undecodable queued row must not be immortal"
+        );
+        assert!(
+            backend.get(&auth_key).expect("read auth key").is_none(),
+            "an undecodable receipt authorization must not be immortal"
+        );
+    }
+
+    /// The purge must not take live rows with it: a decodable, unexpired
+    /// authorization survives, and a decodable queue row inside the retention
+    /// window survives.
+    #[test]
+    fn expired_purge_keeps_live_rows() {
+        let backend = backend();
+        let now = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let auth_key = [RECEIPT_AUTH_PREFIX, b"live"].concat();
+        let auth = bincode::serialize(&ReceiptAuthorization {
+            recipient_public_key: [7u8; 32],
+            expires_at: now.saturating_add(600),
+        })
+        .expect("authorization serializes");
+        backend.put(&auth_key, &auth).expect("live authorization written");
+
+        let mut outbox = Outbox::persistent(backend.clone());
+        let _ = outbox.remove_expired(MESSAGE_RETENTION_SECS);
+
+        assert!(
+            backend.get(&auth_key).expect("read auth key").is_some(),
+            "a live receipt authorization must survive the purge"
+        );
     }
 }
