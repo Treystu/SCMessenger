@@ -117,6 +117,20 @@ pub struct ChangeWatch {
 
 impl ChangeWatch {
     /// Wait for the next OS notification that a local address or link changed.
+    ///
+    /// SINGLE CONSUMER, by contract. The shared watch hands every caller the
+    /// same `Notify`, and `notify_one` stores at most one permit per event, so
+    /// a second concurrent consumer does not see the same notification - it
+    /// takes it, and one of the two loops then misses the change. The one
+    /// consumer is `seed_dial::run_interface_monitor`; a second caller that
+    /// awaits `changed()` starves that loop of events rather than duplicating
+    /// them (#497 item 4).
+    ///
+    /// That is why this is a `Notify` and not a broadcast channel: change
+    /// events are coalescing hints for one diff-and-emit loop
+    /// (`LanInterfaceChanged`), not messages each observer must receive.
+    /// `one_notification_wakes_exactly_one_waiter` pins the property this
+    /// contract relies on.
     pub async fn changed(&self) {
         self.notify.notified().await;
     }
@@ -429,6 +443,46 @@ mod tests {
         assert_eq!(
             reopen_backoff(next_failure_count(64, false, short)),
             reopen_backoff(64)
+        );
+    }
+
+    /// #497 item 4: `changed()` is single consumer. A notification is a permit,
+    /// not a broadcast - one event wakes exactly one waiter, and a second
+    /// waiter gets nothing - so two consumers would split the event stream
+    /// instead of both seeing it. Deterministic: permits are checked without
+    /// any timer, by polling each waiter once.
+    #[tokio::test]
+    async fn one_notification_wakes_exactly_one_waiter() {
+        use futures::future::FutureExt;
+
+        let notify = Notify::new();
+        assert!(
+            Box::pin(notify.notified()).now_or_never().is_none(),
+            "no event yet: a waiter must stay pending"
+        );
+
+        notify.notify_one();
+        assert!(
+            Box::pin(notify.notified()).now_or_never().is_some(),
+            "the first waiter takes the event"
+        );
+        assert!(
+            Box::pin(notify.notified()).now_or_never().is_none(),
+            "a second waiter does not also receive it"
+        );
+
+        // Two notifications with no waiter in between are coalesced into one
+        // stored permit, not queued into two: exactly what the doc means by a
+        // coalescing hint rather than a message queue.
+        notify.notify_one();
+        notify.notify_one();
+        assert!(
+            Box::pin(notify.notified()).now_or_never().is_some(),
+            "the coalesced notification wakes one waiter"
+        );
+        assert!(
+            Box::pin(notify.notified()).now_or_never().is_none(),
+            "and it is not delivered twice"
         );
     }
 
