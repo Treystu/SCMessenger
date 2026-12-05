@@ -38,24 +38,45 @@ class NetworkDiagnostics @Inject constructor(
         val dnsResolution: Map<String, Boolean> = emptyMap(),
         val portReachability: Map<Int, Boolean> = emptyMap(),
         val relayConnectivity: Map<String, Boolean> = emptyMap(),
+        /**
+         * Whether the relay stage probed anything at all (#797).
+         *
+         * An empty [relayConnectivity] with this false means "not measured". It must never be
+         * read as a pass: before #797 the summary log rendered an empty stage as `ok`.
+         */
+        val relayProbed: Boolean = false,
         val networkType: NetworkType = NetworkType.UNKNOWN,
         val restrictions: List<String> = emptyList()
     )
 
-    suspend fun testNetworkConnectivity(): NetworkTestResults = withContext(Dispatchers.IO) {
+    /**
+     * Run every stage.
+     *
+     * [relayEndpoints] is the store-and-forward probe's target set, fed from live state by the
+     * caller (`host -> (host, port)`). It defaults to empty because this class holds no peer
+     * knowledge; an empty set is reported as [DiagnosticsStageSummary.NOT_PROBED] rather than
+     * silently reading as a pass (#797).
+     */
+    suspend fun testNetworkConnectivity(
+        relayEndpoints: Map<String, Pair<String, Int>> = emptyMap()
+    ): NetworkTestResults = withContext(Dispatchers.IO) {
+        val relayConnectivity = testRelaySpecificConnectivity(relayEndpoints)
         val results = NetworkTestResults(
             internetConnectivity = testInternetConnectivity(),
             dnsResolution = testDnsResolution(),
             portReachability = testCommonPorts(),
-            relayConnectivity = testRelaySpecificConnectivity(),
+            relayConnectivity = relayConnectivity,
+            relayProbed = relayEndpoints.isNotEmpty(),
             networkType = detectNetworkType(),
             restrictions = detectNetworkRestrictions()
         )
         Timber.i("Network Diagnostics complete: internet=%b dns=%s ports=%s relay=%s type=%s",
             results.internetConnectivity,
-            results.dnsResolution.filterValues { !it }.keys.ifEmpty { setOf("ok") },
-            results.portReachability.filterValues { !it }.keys.ifEmpty { setOf("ok") },
-            results.relayConnectivity.filterValues { !it }.keys.ifEmpty { setOf("ok") },
+            DiagnosticsStageSummary.describe(results.dnsResolution),
+            DiagnosticsStageSummary.describe(
+                results.portReachability.mapKeys { it.key.toString() }
+            ),
+            DiagnosticsStageSummary.describe(results.relayConnectivity, results.relayProbed),
             results.networkType
         )
         results
@@ -110,9 +131,10 @@ class NetworkDiagnostics @Inject constructor(
         }
     }
 
-    private fun testRelaySpecificConnectivity(): Map<String, Boolean> {
-        val relayHosts = mapOf<String, Pair<String, Int>>()
-        return relayHosts.mapValues { (_, hostPort) ->
+    private fun testRelaySpecificConnectivity(
+        relayEndpoints: Map<String, Pair<String, Int>>
+    ): Map<String, Boolean> {
+        return relayEndpoints.mapValues { (_, hostPort) ->
             val (host, port) = hostPort
             try {
                 val socket = Socket()
