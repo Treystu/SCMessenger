@@ -505,10 +505,82 @@ impl DiscoveryScheduler {
             .map(|due| Duration::from_millis(due.saturating_sub(now)))
     }
 
-    /// Apply the coalesced reset now. Call when the timer from
-    /// [`pending_reset_due_in`](Self::pending_reset_due_in) fired. Returns
-    /// `true` when a reset was applied (the caller must attempt immediately),
-    /// `false` when nothing was pending.
+    /// Apply the coalesced reset only if its window has ended.
+    ///
+    /// This is the only entry point reachable from outside this crate. The
+    /// primitive below applies what it is told, and leaving it reachable would
+    /// let any caller reintroduce the early apply that #497 item 3 reports; the
+    /// due-time comparison therefore lives here, next to
+    /// [`pending_reset_due_in`](Self::pending_reset_due_in), because the due
+    /// time is computed from configuration the caller cannot see
+    /// (`coalesce_window_ms` over the live inputs). Returns `true` when a reset
+    /// was applied (the caller must attempt immediately).
+    pub fn apply_pending_reset_if_due(&self) -> bool {
+        let now = self.clock.now_ms();
+        let mut st = self.state.write();
+        let Some(kind) = st.pending_reset else {
+            return false;
+        };
+        // The due decision is taken under the same write lock that applies the
+        // reset, so a concurrent event cannot install a pending reset that the
+        // apply consumes without its own window having ended.
+        match self.pending_due_ms(&st) {
+            Some(due) if now >= due => {}
+            _ => return false,
+        }
+        let (interval_ms, attempts, peers) = self.apply_reset(&mut st, now, kind);
+        tracing::info!(
+            "[DISCOVERY] event={} transport={} phase=aggressive interval_ms={} attempt={} peers={} (deferred reset applied at window end)",
+            kind,
+            self.transport.as_str(),
+            interval_ms,
+            attempts,
+            peers
+        );
+        true
+    }
+
+    /// Apply the coalesced reset if the caller's measured wait covers its
+    /// window. Returns `true` when a reset was applied.
+    ///
+    /// For a caller whose timer slept `slept` and then woke: the due decision
+    /// uses that measured elapsed time as evidence (so a caller that waited the
+    /// window and then woke is not refused because its timer clock and the
+    /// scheduler clock disagree), while still refusing when a newer coalesce
+    /// installed a window the caller's wait does not cover. Comparison and
+    /// apply are under one write lock (#497 item 3).
+    pub fn apply_pending_reset_after(&self, slept: Duration) -> bool {
+        let now = self.clock.now_ms();
+        let effective = now.saturating_add(u64::try_from(slept.as_millis()).unwrap_or(u64::MAX));
+        let mut st = self.state.write();
+        let Some(kind) = st.pending_reset else {
+            return false;
+        };
+        match self.pending_due_ms(&st) {
+            Some(due) if effective >= due => {}
+            _ => return false,
+        }
+        let (interval_ms, attempts, peers) = self.apply_reset(&mut st, now, kind);
+        tracing::info!(
+            "[DISCOVERY] event={} transport={} phase=aggressive interval_ms={} attempt={} peers={} (deferred reset applied at window end)",
+            kind,
+            self.transport.as_str(),
+            interval_ms,
+            attempts,
+            peers
+        );
+        true
+    }
+
+    /// Apply the coalesced reset now. Returns `true` when a reset was applied
+    /// (the caller must attempt immediately), `false` when nothing was pending.
+    ///
+    /// This applies what it is told: it is for a caller that has already
+    /// measured the window on this same clock - the CLI dial loop, which sleeps
+    /// exactly [`pending_reset_due_in`](Self::pending_reset_due_in) before
+    /// calling. A caller that has not measured the window must use
+    /// [`apply_pending_reset_if_due`](Self::apply_pending_reset_if_due), which
+    /// decides under the write lock (#497 item 3).
     pub fn apply_pending_reset(&self) -> bool {
         let now = self.clock.now_ms();
         let applied = {

@@ -205,10 +205,16 @@ impl DiscoveryCoordinator {
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
     }
 
-    /// Apply the coalesced reset now; `true` means attempt immediately.
+    /// Apply the coalesced reset if it is actually due; `true` means attempt
+    /// immediately.
+    ///
+    /// A caller that arrives early (timer granularity, or a wall-clock step
+    /// backwards) must not collapse the coalescing window and defeat flap
+    /// damping, so this goes through the scheduler's due-gated entry point
+    /// rather than its crate-internal primitive (#497 item 3).
     pub fn apply_pending_reset(&self, transport: DiscoveryTransport) -> bool {
         self.scheduler(transport)
-            .is_some_and(|s| s.apply_pending_reset())
+            .is_some_and(|s| s.apply_pending_reset_if_due())
     }
 }
 
@@ -534,6 +540,60 @@ mod tests {
         assert_eq!(after.resets, before.resets);
         assert_eq!(after.attempts, before.attempts);
         assert_eq!(after.interval_ms, before.interval_ms);
+    }
+
+    #[test]
+    fn an_early_apply_is_refused_until_the_window_ends() {
+        // #497 item 3: the coordinator owns the due-time invariant. A caller
+        // arriving before the coalescing window ends - an over-eager timer, or a
+        // clock stepped backwards - must not apply the deferred reset early,
+        // otherwise flap damping collapses back to a reset per event.
+        let clock = Arc::new(FakeClock(AtomicU64::new(1_000_000)));
+        let c = coordinator(clock.clone());
+        assert_eq!(
+            c.on_event(DiscoveryEvent::BleOn),
+            vec![DiscoveryTransport::Ble]
+        );
+        for _ in 0..3 {
+            c.next_delay_ms(DiscoveryTransport::Ble);
+        }
+        clock.0.fetch_add(100, Ordering::SeqCst);
+        assert!(c.on_event(DiscoveryEvent::BleOn).is_empty());
+        let floor = floor_ms(DiscoveryTransport::Ble);
+        let before = snapshot(&c, DiscoveryTransport::Ble);
+
+        assert!(
+            !c.apply_pending_reset(DiscoveryTransport::Ble),
+            "an early apply must be refused"
+        );
+        assert_eq!(
+            snapshot(&c, DiscoveryTransport::Ble).resets,
+            before.resets,
+            "a refused apply changes nothing"
+        );
+        assert_eq!(
+            c.pending_reset_due_ms(DiscoveryTransport::Ble),
+            Some(floor - 100),
+            "the deferred reset is still pending, not consumed"
+        );
+
+        // Clock stepped backwards after the caller decided it was due: still
+        // refused, and the reset survives to be applied at its real due time.
+        clock.0.fetch_sub(200, Ordering::SeqCst);
+        assert!(!c.apply_pending_reset(DiscoveryTransport::Ble));
+        assert_eq!(
+            c.pending_reset_due_ms(DiscoveryTransport::Ble),
+            Some(floor + 100)
+        );
+
+        clock.0.fetch_add(floor + 100, Ordering::SeqCst);
+        assert!(
+            c.apply_pending_reset(DiscoveryTransport::Ble),
+            "at the due instant it applies"
+        );
+        assert!(is_aggressive(&c, DiscoveryTransport::Ble));
+        assert_eq!(c.pending_reset_due_ms(DiscoveryTransport::Ble), None);
+        assert!(!c.apply_pending_reset(DiscoveryTransport::Ble));
     }
 
     #[test]

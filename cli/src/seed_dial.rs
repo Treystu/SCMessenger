@@ -113,7 +113,13 @@ impl SeedDialClient {
                 _ = &mut sleep => return WaitOutcome::Elapsed,
                 _ = self.wake.notified() => return WaitOutcome::Woken,
                 _ = due => {
-                    if self.scheduler.apply_pending_reset() {
+                    // The gate gets the wait this loop actually slept, so a
+                    // window this wake covered still applies while a newer
+                    // coalesce it did not cover is refused (#497 item 3).
+                    if self
+                        .scheduler
+                        .apply_pending_reset_after(pending.unwrap_or_default())
+                    {
                         return WaitOutcome::Woken;
                     }
                 }
