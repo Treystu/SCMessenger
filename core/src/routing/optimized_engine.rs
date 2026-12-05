@@ -315,6 +315,32 @@ impl OptimizedRoutingEngine {
     }
 
     /// Clear unreachable status for peer
+    /// #490: the single sanctioned write path for a delivery outcome on a peer
+    /// the transport observed.
+    ///
+    /// `None` means the peer id could not be read, and is a deliberate no-op: no
+    /// routing cell is written for a peer that cannot be named. Swarm event
+    /// handlers call this instead of reaching into
+    /// `base_engine_mut().local_cell_mut()`, so every routing write made on the
+    /// transport's behalf goes through one entry point rather than three.
+    pub fn note_delivery_outcome(&mut self, peer: Option<&[u8; 32]>, success: bool) {
+        if let Some(peer) = peer {
+            self.base_engine_mut()
+                .local_cell_mut()
+                .update_reliability(peer, success);
+        }
+    }
+
+    /// #490: as [`Self::note_delivery_outcome`], for the gateway marking the
+    /// swarm makes when a peer registers as a mesh peer.
+    pub fn note_gateway_observed(&mut self, peer: Option<&[u8; 32]>) {
+        if let Some(peer) = peer {
+            self.base_engine_mut()
+                .local_cell_mut()
+                .mark_as_gateway(peer, true);
+        }
+    }
+
     pub fn clear_unreachable_peer(&mut self, peer_id: &str) {
         self.negative_cache.clear_unreachable(peer_id);
     }
@@ -511,6 +537,57 @@ mod tests {
 
     fn make_hint(id: u8) -> [u8; 8] {
         [id, 0, 0, 0, 0, 0, 0, 0]
+    }
+
+    #[test]
+    fn transport_routing_writes_are_no_ops_for_an_unnameable_peer() {
+        // #490: the transport's reliability and gateway writes go through the
+        // engine now. A peer whose id could not be read writes nothing, and an
+        // unobserved peer is never created by a write.
+        let mut engine = OptimizedRoutingEngine::new(make_peer_id(1), make_hint(1));
+        let known = make_peer_id(2);
+        engine.peer_seen(known, TransportType::TCP);
+        let before = engine
+            .base_engine()
+            .local_cell()
+            .get_peer(&known)
+            .expect("peer tracked after peer_seen")
+            .reliability_score;
+
+        engine.note_delivery_outcome(None, true);
+        assert_eq!(
+            engine.base_engine().local_cell().peer_count(),
+            1,
+            "an unnameable peer writes nothing"
+        );
+
+        engine.note_delivery_outcome(Some(&known), true);
+        let after = engine
+            .base_engine()
+            .local_cell()
+            .get_peer(&known)
+            .expect("peer tracked")
+            .reliability_score;
+        assert!(
+            after > before,
+            "a named delivery success raises reliability ({before} -> {after})"
+        );
+
+        engine.note_gateway_observed(Some(&make_peer_id(9)));
+        assert_eq!(
+            engine.base_engine().local_cell().peer_count(),
+            1,
+            "marking an unobserved peer as a gateway does not create it"
+        );
+        assert!(
+            !engine
+                .base_engine()
+                .local_cell()
+                .get_peer(&known)
+                .expect("peer tracked")
+                .is_gateway,
+            "an unrelated write does not mark a known peer as a gateway"
+        );
     }
 
     #[test]
