@@ -8,9 +8,12 @@ import java.net.URLEncoder
  *
  * Replaces the bare `http://LAN/scmessenger.apk` URL with a single-scan
  * `scmessenger://install?apk=<urlencoded>&v=<versionName>&vc=<code>[&sha256=...]`
- * string carrying the download URL plus version identity. The SHA-256 slot is
- * reserved for hash-pinned verification; emit currently sends null until the
- * hash source lands. Accept-side parsing in JoinMesh is a deferred follow-up.
+ * string carrying the download URL plus version identity and, since the
+ * 2026-12-08 perfection pass, the real SHA-256 of the APK being served
+ * (computed by ApkShareManager from the installed APK file and emitted by
+ * ApkShareDialog). Receivers verify a downloaded APK with
+ * [verifyApkSha256] / [ApkShareManager.verifyApkFileSha256] before install;
+ * the hash is also displayed in the share dialog for manual comparison.
  */
 data class InstallPayload(
     val apkUrl: String,
@@ -20,6 +23,37 @@ data class InstallPayload(
 )
 
 private const val INSTALL_SCHEME_PREFIX = "scmessenger://install?"
+
+/**
+ * SHA-256 of a byte stream, lowercase hex. Closes the stream.
+ */
+fun sha256HexOf(input: java.io.InputStream): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    input.use { stream ->
+        val buffer = ByteArray(8192)
+        while (true) {
+            val read = stream.read(buffer)
+            if (read == -1) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * Verify [actualSha256Hex] against the hash carried by this payload.
+ * Returns false when the payload carries no hash (nothing to pin against),
+ * when either value is malformed, or when the hashes differ.
+ */
+fun InstallPayload.verifyApkSha256(actualSha256Hex: String?): Boolean {
+    val expected = sha256Hex ?: return false
+    val actual = actualSha256Hex?.trim()?.lowercase() ?: return false
+    if (!actual.matches(Regex("^[0-9a-f]{64}$"))) return false
+    return java.security.MessageDigest.isEqual(
+        expected.toByteArray(Charsets.US_ASCII),
+        actual.toByteArray(Charsets.US_ASCII)
+    )
+}
 
 /**
  * Build the compact install URI for QR emission.

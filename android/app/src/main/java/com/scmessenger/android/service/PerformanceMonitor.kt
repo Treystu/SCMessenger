@@ -125,7 +125,7 @@ class PerformanceMonitor(context: Context) {
         val seconds = TimeUnit.MILLISECONDS.toSeconds(uptimeMs) % 60
         val minutes = TimeUnit.MILLISECONDS.toMinutes(uptimeMs) % 60
         val hours = TimeUnit.MILLISECONDS.toHours(uptimeMs)
-        return String.format("%dh %dm %ds", hours, minutes, seconds)
+        return String.format(java.util.Locale.US, "%dh %dm %ds", hours, minutes, seconds)
     }
 
     /**
@@ -154,10 +154,36 @@ class PerformanceMonitor(context: Context) {
     }
 
     /**
-     * Write ANR event to file (Disabled in Paranoid Mode for zero file telemetry).
+     * Write ANR event to file.
+     *
+     * FOR-REAL IMPLEMENTATION (census C-04 on #831): this was an empty
+     * no-op behind a "Disabled in Paranoid Mode" comment that read no
+     * mode — ANR events were never written to file in ANY mode, while
+     * recordAnrEvent's call site ("Write event to file") and
+     * clearAnrEvents' file deletion both assumed the files exist. The
+     * event is now written to the monitor's own store,
+     * filesDir/anr_diagnostics/<eventId>.txt — the directory init creates
+     * and clearAnrEvents clears. The event also reaches the diagnostics
+     * bundle through the app's real logging pipeline: recordAnrEvent logs
+     * it via Timber, and FileLoggingTree persists Timber output to
+     * mesh_diagnostics.log, the file the bundle's log section reads.
      */
     private fun writeAnrEvent(anrEvent: AnrEvent) {
-        // No-op in Paranoid Mode: diagnostic events are not written to disk
+        try {
+            anrDir.mkdirs()
+            File(anrDir, "${anrEvent.eventId}.txt").writeText(
+                buildString {
+                    appendLine("event_id=${anrEvent.eventId}")
+                    appendLine("timestamp_ms=${anrEvent.timestamp}")
+                    appendLine("duration_ms=${anrEvent.durationMs}")
+                    appendLine("context=${anrEvent.context}")
+                    appendLine("android_version=${anrEvent.androidVersion}")
+                    appendLine("device=${anrEvent.device}")
+                }
+            )
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to write ANR event file for %s", anrEvent.eventId)
+        }
     }
 
     /**

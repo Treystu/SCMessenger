@@ -48,6 +48,10 @@ fun DiagnosticsScreen(
         logText = loadingLogsText
     }
     var networkDiagnosticsReport by remember { mutableStateOf<DiagnosticsReporter.NetworkDiagnosticsReport?>(null) }
+    // FIELD-CURE E5: share failures must be VISIBLE. Previously a Failed
+    // result was only written to the log, so a broken export looked like a
+    // button that did nothing.
+    var shareError by remember { mutableStateOf<String?>(null) }
     var notificationStats by remember { mutableStateOf(NotificationHelper.getNotificationStats()) }
     var performanceHealthStatus by remember { mutableStateOf("") }
     var anrStats by remember { mutableStateOf("") }
@@ -61,6 +65,38 @@ fun DiagnosticsScreen(
     fun refreshLogs() {
         scope.launch {
             logText = viewModel.getDiagnosticsLogs(limit = 250)
+        }
+    }
+
+    // HONEST-EXPORT CURE (#830): the share button exports a REAL bundle.
+    // In Paranoid Mode the export first asks for the one-time confirmation;
+    // a blocked export is surfaced in the error card, never shared as a file.
+    val settingsState by viewModel.settings.collectAsState()
+    var showParanoidExportConfirm by remember { mutableStateOf(false) }
+
+    fun launchDiagnosticsShare(exportOnceConfirmed: Boolean) {
+        scope.launch {
+            when (val bundleResult = viewModel.buildTesterDiagnosticsBundle(exportOnceConfirmed)) {
+                is SettingsViewModel.DiagnosticsBundleResult.Blocked ->
+                    shareError = bundleResult.reason
+                is SettingsViewModel.DiagnosticsBundleResult.Ready -> {
+                    // ANR-2026-09-09 recurrence fix: bundle write + URI
+                    // resolution run on IO inside the controller; failures
+                    // come back as a result value instead of an uncaught
+                    // IllegalArgumentException on the main thread.
+                    when (val result = DiagnosticsShareController.shareDiagnosticsBundle(
+                        context,
+                        bundleResult.bundleText
+                    )) {
+                        is DiagnosticsShareController.DiagnosticsShareResult.Started ->
+                            shareError = null
+                        is DiagnosticsShareController.DiagnosticsShareResult.Failed -> {
+                            Timber.w("Diagnostics share failed: %s", result.reason)
+                            shareError = "Diagnostics share failed: ${result.reason}"
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -118,6 +154,37 @@ fun DiagnosticsScreen(
         )
     }
 
+    // HONEST-EXPORT CURE (#830): Paranoid Mode one-time export confirmation.
+    // Confirming generates a REAL bundle and opens the share sheet; the
+    // bundle goes nowhere unless the user picks a destination there.
+    if (showParanoidExportConfirm) {
+        AlertDialog(
+            onDismissRequest = { showParanoidExportConfirm = false },
+            title = { Text("Paranoid Mode — export diagnostics?") },
+            text = {
+                Text(
+                    "Paranoid Mode blocks diagnostic exports. \"Export once\" generates a real " +
+                        "diagnostics bundle (core diagnostics JSON, pending outbox count and " +
+                        "recent diagnostics logs) and opens the share sheet. Nothing is sent " +
+                        "anywhere unless you choose a destination in the share sheet."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showParanoidExportConfirm = false
+                    launchDiagnosticsShare(exportOnceConfirmed = true)
+                }) {
+                    Text("Export once")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showParanoidExportConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -138,19 +205,13 @@ fun DiagnosticsScreen(
                         Icon(imageVector = Icons.Default.Delete, contentDescription = stringResource(R.string.diagnostics_action_clear))
                     }
                     IconButton(onClick = {
-                        scope.launch {
-                            // ANR-2026-09-09 recurrence fix: bundle write + URI
-                            // resolution run on IO inside the controller; failures
-                            // come back as a result value instead of an uncaught
-                            // IllegalArgumentException on the main thread.
-                            when (val result = DiagnosticsShareController.shareDiagnosticsBundle(
-                                context,
-                                viewModel.buildTesterDiagnosticsBundle()
-                            )) {
-                                is DiagnosticsShareController.DiagnosticsShareResult.Started -> Unit
-                                is DiagnosticsShareController.DiagnosticsShareResult.Failed ->
-                                    Timber.w("Diagnostics share failed: %s", result.reason)
-                            }
+                        // HONEST-EXPORT CURE (#830): Paranoid Mode asks for
+                        // the one-time export confirmation first; every other
+                        // mode exports the real bundle immediately.
+                        if (settingsState?.discoveryMode == uniffi.api.DiscoveryMode.PARANOID) {
+                            showParanoidExportConfirm = true
+                        } else {
+                            launchDiagnosticsShare(exportOnceConfirmed = false)
                         }
                     }) {
                         Icon(Icons.Default.Share, contentDescription = stringResource(R.string.diagnostics_action_share))
@@ -169,6 +230,27 @@ fun DiagnosticsScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
+            // FIELD-CURE E5: visible share-failure surface.
+            shareError?.let { reason ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            text = reason,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Button(onClick = { shareError = null }) {
+                            Text(stringResource(R.string.dismiss))
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+
             // Network diagnostics card
             Card(
                 modifier = Modifier.fillMaxWidth(),

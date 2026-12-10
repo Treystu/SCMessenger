@@ -804,13 +804,71 @@ class SettingsViewModel @Inject constructor(
     }
 
     /**
+     * Result of a tester diagnostics bundle request.
+     *
+     * HONEST-EXPORT CURE (#830): a blocked export is a state the UI surfaces
+     * to the user, never a text payload dressed up as a bundle. Only [Ready]
+     * carries bundle text, and it is always assembled from live repository
+     * data.
+     */
+    sealed class DiagnosticsBundleResult {
+        /** A real bundle, assembled from live repository data. Safe to share. */
+        data class Ready(val bundleText: String) : DiagnosticsBundleResult()
+
+        /** No bundle was produced. [reason] is shown to the user as-is. */
+        data class Blocked(val reason: String) : DiagnosticsBundleResult()
+    }
+
+    /**
+     * The DiscoveryMode the export gate reads: the persisted settings (what a
+     * fresh process would load), falling back to the in-memory settings state
+     * if the persisted read fails. Must be called from a background context.
+     */
+    private fun currentDiscoveryMode(): uniffi.api.DiscoveryMode {
+        return try {
+            meshRepository.loadSettings().discoveryMode
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to load settings for the diagnostics export gate; using in-memory settings")
+            _settings.value?.discoveryMode ?: uniffi.api.DiscoveryMode.NORMAL
+        }
+    }
+
+    /**
      * ANR FIX (P0_ANDROID_017): Build diagnostics bundle asynchronously.
      * All blocking I/O operations (exportDiagnostics, getPendingOutboxCount, getDiagnosticsLogs)
      * are moved to IO dispatcher to prevent UI thread blocking.
+     *
+     * HONEST-EXPORT CURE (#830): this previously returned an unconditional
+     * stub string ("Paranoid Mode active: Telemetry and diagnostic exports
+     * disabled.") in EVERY mode — it never read the DiscoveryMode and never
+     * called the repository, so the shared "bundle" was fake. It now
+     * assembles a real bundle from exportDiagnosticsAsync() + the pending
+     * outbox count + getDiagnosticsLogs(). PARANOID mode blocks the export
+     * unless the user gave the one-time in-app confirmation
+     * ([exportOnceConfirmed]); a blocked export returns
+     * [DiagnosticsBundleResult.Blocked] and produces NO bundle text.
      */
-    suspend fun buildTesterDiagnosticsBundle(): String {
+    suspend fun buildTesterDiagnosticsBundle(exportOnceConfirmed: Boolean = false): DiagnosticsBundleResult {
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            "Paranoid Mode active: Telemetry and diagnostic exports disabled."
+            val mode = currentDiscoveryMode()
+            if (mode == uniffi.api.DiscoveryMode.PARANOID && !exportOnceConfirmed) {
+                return@withContext DiagnosticsBundleResult.Blocked(
+                    reason = "Diagnostics export is blocked in Paranoid Mode. " +
+                        "Confirm the one-time export in the app to generate a real bundle."
+                )
+            }
+            val diagnosticsJson = meshRepository.exportDiagnosticsAsync()
+            val pendingOutboxCount = meshRepository.getPendingOutboxCount()
+            val recentLogs = meshRepository.getDiagnosticsLogs(DIAGNOSTICS_BUNDLE_LOG_LIMIT)
+            DiagnosticsBundleResult.Ready(
+                bundleText = assembleDiagnosticsBundle(
+                    generatedAtEpochMs = System.currentTimeMillis(),
+                    discoveryMode = mode,
+                    pendingOutboxCount = pendingOutboxCount,
+                    diagnosticsJson = diagnosticsJson,
+                    recentLogs = recentLogs
+                )
+            )
         }
     }
 
@@ -1162,5 +1220,43 @@ class SettingsViewModel @Inject constructor(
                 _isLoading.value = false
             }
         }
+    }
+}
+
+/** Number of recent diagnostics log lines included in a tester bundle. */
+internal const val DIAGNOSTICS_BUNDLE_LOG_LIMIT = 500
+
+/**
+ * HONEST-EXPORT CURE (#830): assemble the tester diagnostics bundle text from
+ * its three real ingredients — the core diagnostics JSON, the pending outbox
+ * count, and the recent diagnostics logs. Pure function of its inputs so the
+ * format is pinned by unit tests; the ViewModel supplies live values.
+ */
+internal fun assembleDiagnosticsBundle(
+    generatedAtEpochMs: Long,
+    discoveryMode: uniffi.api.DiscoveryMode,
+    pendingOutboxCount: Int,
+    diagnosticsJson: String,
+    recentLogs: String
+): String {
+    val generatedAt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", java.util.Locale.US)
+        .format(java.util.Date(generatedAtEpochMs))
+    // Built line by line, not as an indented raw string: the interpolated
+    // log/JSON content carries no indentation, which would defeat
+    // trimIndent() and leave the literal lines padded in the shared file.
+    return buildString {
+        appendLine("SCMessenger Diagnostics Bundle")
+        appendLine("Generated: $generatedAt")
+        appendLine("Discovery mode: ${discoveryMode.name}")
+        appendLine()
+        appendLine("== Pending Outbox ==")
+        appendLine("pending_outbox=$pendingOutboxCount")
+        appendLine()
+        appendLine("== Core Diagnostics JSON ==")
+        appendLine(diagnosticsJson)
+        appendLine()
+        appendLine("== Recent Diagnostics Logs (last $DIAGNOSTICS_BUNDLE_LOG_LIMIT) ==")
+        append(recentLogs)
+        appendLine()
     }
 }

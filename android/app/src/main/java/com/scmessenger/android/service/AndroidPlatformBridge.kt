@@ -496,10 +496,31 @@ class AndroidPlatformBridge @Inject constructor(
             Timber.w("wifiAwareCreateDataPath: WiFi Aware transport not available")
             return false
         }
-        Timber.i("wifiAwareCreateDataPath: data path to $peerId (${pmk.size} bytes PMK)")
-        // Data path is established automatically by WifiAwareTransport on discovery
-        // PMK-based authentication would require extending WifiAwareTransport
-        return aware.sendData(peerId, ByteArray(0)) || true
+        if (!aware.isAvailable()) {
+            Timber.w("wifiAwareCreateDataPath: WiFi Aware not available on this device")
+            return false
+        }
+        // NO-STUBS GATE (#831): this used to return
+        // `aware.sendData(peerId, ByteArray(0)) || true` — success reported
+        // unconditionally. The probe could never report success honestly:
+        // AwareConnection.send() is a structural no-op that always returns
+        // false once the loopback proxy is active (delivery happens via
+        // libp2p dialing the loopback address), so the forced `|| true` was
+        // the only live path. There is also no synchronous create step to
+        // perform: WifiAwareTransport initiates the data path automatically
+        // when a peer is discovered, and the Rust core learns the resulting
+        // address through the onDataPathConfirmed callback (a false return
+        // here makes the core fail the request as "platform rejected", a
+        // true return makes it await that confirmation). The truthful
+        // answer is therefore transport readiness: accept only when the
+        // transport is attached and discovery is running, which is what
+        // makes the automatic data path possible.
+        // PMK-based authentication would require extending WifiAwareTransport.
+        val started = aware.isStarted()
+        Timber.i(
+            "wifiAwareCreateDataPath: data path to $peerId (${pmk.size} bytes PMK), transportStarted=$started"
+        )
+        return started
     }
 
     override fun wifiAwareStop() {
@@ -508,7 +529,7 @@ class AndroidPlatformBridge @Inject constructor(
     }
 
     // ========================================================================
-    // WIFI DIRECT BRIDGE (stubs — pending WifiDirectTransport integration)
+    // WIFI DIRECT BRIDGE (wired to WifiDirectTransport via setWifiDirectTransport)
     // ========================================================================
 
     override fun wifiDirectDiscoverPeers(): Boolean {

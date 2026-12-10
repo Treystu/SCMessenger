@@ -1,6 +1,7 @@
 package com.scmessenger.android.data
 
 import com.scmessenger.android.R
+import com.scmessenger.android.BuildConfig
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.SharedPreferences
@@ -64,6 +65,17 @@ open class MeshRepository(
      * Activity reference. */
     fun appContext(): Context = context.applicationContext
     private val networkFailureMetrics = NetworkFailureMetrics()
+
+    /**
+     * LAN-ONLY CUT: the LAN gate. In a LAN_ONLY build this is always true and
+     * is not user-killable: the swarm, mDNS/NSD discovery and the TCP subnet
+     * probe run on the local network (TCP/9001) even when the user-facing
+     * internet setting is off. In a standard build it is exactly
+     * settings.internetEnabled (stock behaviour). internetEnabled continues
+     * to govern relay/DHT/internet features in both builds.
+     */
+    private fun lanGateEnabled(settings: uniffi.api.MeshSettings): Boolean =
+        BuildConfig.LAN_ONLY || settings.internetEnabled
     private val transportHealthMonitor = com.scmessenger.android.transport.TransportHealthMonitor()
     private val retryBackoff = com.scmessenger.android.utils.BackoffStrategy()
 
@@ -2852,7 +2864,7 @@ open class MeshRepository(
                         wifiAwareEnabled = settings.wifiAwareEnabled,
                         wifiDirectEnabled = settings.wifiDirectEnabled
                     )
-                    transportManager?.startAll(enableMdns = settings.internetEnabled)
+                    transportManager?.startAll(enableMdns = lanGateEnabled(settings))
                     startTransportStatusMonitor()
                 } catch (e: Exception) {
                     Timber.w(e, "TransportManager startAll failed; continuing with individual transports")
@@ -4093,8 +4105,8 @@ open class MeshRepository(
     /** Returns true only when the swarm started and a bridge is wired. */
     private suspend fun initializeAndStartSwarmLocked(): Boolean = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val settings = loadSettings()
-        if (!settings.internetEnabled) {
-            Timber.d("Swarm/Internet disabled in settings")
+        if (!lanGateEnabled(settings)) {
+            Timber.d("Swarm/LAN disabled in settings")
             return@withContext false
         }
 
@@ -4777,9 +4789,12 @@ open class MeshRepository(
             Timber.w("ID_RESOLUTION: Failed to resolve ID '$trimmed' to public_key_hex: ${e.message}")
         }
 
-        // Fallback: Normalize the input ID (libp2p peer ID or other format)
+        // Fallback: Normalize the input ID (libp2p peer ID or other format).
+        // FIELD-CURE E2: unresolved fallbacks are NEVER cached. Caching them
+        // froze a peer's thread key at its raw identity_id flavor for the
+        // whole session, so the same human kept two conversation threads
+        // even after their contact/ledger record made resolution possible.
         val normalizedFallback = PeerIdValidator.normalize(trimmed)
-        canonicalIdCache[trimmed] = normalizedFallback
         Timber.d("ID_RESOLUTION: Fallback to normalized input: ${normalizedFallback.take(16)}...")
         return normalizedFallback
     }
@@ -5806,6 +5821,40 @@ open class MeshRepository(
                 }
             }
 
+            // FIELD-CURE E2 (phantom/clone identity): core resolveIdentity()
+            // falls back to a curve-point HEURISTIC for unknown 64-hex ids —
+            // roughly half of all blake3 identity_ids are valid curve points,
+            // so an identity_id with no stored record behind it comes back
+            // AS IF it were a public key, and the message gets encrypted to
+            // a hash nobody can decrypt (the field failure: a stored, never
+            // delivered message to a duplicate-looking identity). A resolved
+            // key that merely echoes the routing id is only trustworthy when
+            // an authoritative record carries that exact key: a contact, a
+            // discovered peer's advertised key, or a ledger entry. Without
+            // one, treat the peer as unresolved and let the existing
+            // queue-for-discovery path below handle it.
+            if (publicKey != null && routingPeerId.length == 64 &&
+                publicKey.equals(routingPeerId, ignoreCase = true)
+            ) {
+                val authoritative = contact?.publicKey?.equals(routingPeerId, ignoreCase = true) == true ||
+                    _discoveredPeers.value.values.any {
+                        it.publicKey?.equals(routingPeerId, ignoreCase = true) == true
+                    } ||
+                    try {
+                        getAllLedgerEntries().any {
+                            it.publicKey?.equals(routingPeerId, ignoreCase = true) == true
+                        }
+                    } catch (e: Exception) {
+                        false
+                    }
+                if (!authoritative) {
+                    Timber.w(
+                        "FIELD-CURE E2: refusing heuristic key for unresolved 64-hex id ${routingPeerId.take(12)}...; queueing for discovery instead of encrypting to a possible identity hash"
+                    )
+                    publicKey = null
+                }
+            }
+
             // Use public key as canonical peer ID for history storage
             var normalizedPeerId = if (publicKey != null) {
                 normalizePublicKey(publicKey) ?: routingPeerId
@@ -5949,6 +5998,23 @@ open class MeshRepository(
                         isKnown = stillKnown
                     }
                 }
+            }
+
+            // FIELD-CURE E2: never message our own identity, in any flavor.
+            // Self-discovery (own advertisement heard over another transport)
+            // must not be able to spawn a phantom conversation with ourselves.
+            try {
+                val ownKeys = ownIdentityKeySet()
+                if (ownKeys.any {
+                        it.equals(routingPeerId, ignoreCase = true) ||
+                            it.equals(normalizedPeerId, ignoreCase = true)
+                    }
+                ) {
+                    Timber.w("FIELD-CURE E2: sendMessage to own identity blocked (${routingPeerId.take(12)}...)")
+                    return@withContext
+                }
+            } catch (e: Exception) {
+                Timber.d("own-identity check skipped: ${e.message}")
             }
 
             // 1. Save to history IMMEDIATELY.
@@ -6184,6 +6250,17 @@ open class MeshRepository(
     }
 
     open suspend fun dial(multiaddr: String) {
+        // FIELD-CURE E4: LAN_ONLY builds never dial non-LAN targets (relay,
+        // internet, ephemeral ports). The skip is logged at warning level:
+        // the first E4 cut logged it at debug, which made the 2026-12-10
+        // discovery regression (census C-01) invisible in Diagnostics —
+        // every first-contact dial was being skipped and nothing showed it.
+        if (BuildConfig.LAN_ONLY &&
+            !com.scmessenger.android.utils.LanOnlyPolicy.isLanDialAddress(multiaddr)
+        ) {
+            Timber.w("LAN_ONLY dial skipped (not a LAN mesh address): $multiaddr")
+            return
+        }
         // No withContext(Dispatchers.IO) needed: SwarmBridge.dial is a suspend
         // FFI call (Issue 5) that awaits the swarm reply without blocking.
         try {
@@ -6197,7 +6274,9 @@ open class MeshRepository(
                 Timber.d("Dial to $multiaddr skipped by core guard: ${e.message}")
                 return
             }
-            Timber.e(e, "Failed to dial $multiaddr")
+            // FIELD-CURE E4: a routine dial failure is a one-line warning,
+            // not an error with a full stack trace flooding Diagnostics.
+            Timber.w("Failed to dial $multiaddr: ${e.message}")
             throw e
         }
     }
@@ -6219,7 +6298,7 @@ open class MeshRepository(
      */
     private suspend fun ensureBootstrapRelayConnected() {
         if (swarmBridge == null) {
-            Timber.w("Skipping bootstrap relay connect: SwarmBridge not wired yet")
+            Timber.w("Skipping bootstrap relay connect: SwarmBridge is null (mesh service not started)")
             return
         }
         val relay = ledgerManager?.getPreferredRelays(1u)?.firstOrNull()
@@ -7245,7 +7324,7 @@ open class MeshRepository(
                         wifiAwareEnabled = settings.wifiAwareEnabled,
                         wifiDirectEnabled = settings.wifiDirectEnabled
                     )
-                    tm.startAll(enableMdns = settings.internetEnabled)
+                    tm.startAll(enableMdns = lanGateEnabled(settings))
                 }
                 Timber.d("triggerTransportRescan: repository BLE + manager transports restarted")
             } catch (e: Exception) {
@@ -7968,8 +8047,10 @@ open class MeshRepository(
         }
 
         // Apply Internet settings (Swarm + TCP/mDNS)
+        // LAN-ONLY CUT: TCP/mDNS is a LAN transport in this build, so an
+        // internet toggle-off must not kill it; lanGateEnabled() keeps it on.
         if (settings.internetEnabled != currentSettings.internetEnabled) {
-            if (settings.internetEnabled) {
+            if (lanGateEnabled(settings)) {
                 // Internet transport is handled by SwarmBridge, started via initializeAndStartSwarm
                 transportManager?.enableTransport(TransportType.TCP_MDNS)
                 Timber.d("Internet transport (and mDNS LAN) enabled via settings")
@@ -8148,7 +8229,8 @@ open class MeshRepository(
                         Timber.d("Dialing $finalAddr")
                     }
                 } catch (e: Exception) {
-                    Timber.e(e, "Failed to dial $addr")
+                    // FIELD-CURE E4: one-line warning, no stack-trace spam.
+                    Timber.w("Failed to dial $addr: ${e.message}")
                 }
             }
         }
@@ -9442,6 +9524,14 @@ open class MeshRepository(
     @Volatile private var cachedPendingOutbox: List<PendingOutboundEnvelope> = emptyList()
     @Volatile private var pendingOutboxCacheTimeMs: Long = 0L
     private val pendingOutboxCacheTtlMs = 1000L  // 1 second TTL
+
+    /**
+     * HONEST-EXPORT CURE (#830): number of envelopes currently queued in the
+     * pending outbox. This is the count the diagnostics bundle reports; it is
+     * derived from the real outbox file via [loadPendingOutboxAsync], never
+     * from a cached UI counter.
+     */
+    suspend fun getPendingOutboxCount(): Int = loadPendingOutboxAsync().size
 
     /**
      * ANR FIX (P0_ANDROID_017): Load pending outbox asynchronously to avoid Main thread I/O.
@@ -10932,8 +11022,16 @@ open class MeshRepository(
         val normalized = rawAddresses
             .mapNotNull { normalizeAddressHint(it) }
             .distinct()
-        val prioritized = prioritizeAddressesForCurrentNetwork(normalized)
-        val relayCircuits = if (includeRelayCircuits && !routePeerId.isNullOrBlank() && PeerIdValidator.isLibp2pPeerId(routePeerId)) {
+        // FIELD-CURE E4: in LAN_ONLY builds the dial policy has ONE home
+        // (LanOnlyPolicy): only private/link-local TCP addresses on the mesh
+        // ports are candidates, and relay circuits are never constructed.
+        val prioritizedAll = prioritizeAddressesForCurrentNetwork(normalized)
+        val prioritized = if (BuildConfig.LAN_ONLY) {
+            com.scmessenger.android.utils.LanOnlyPolicy.filterLanDialAddresses(prioritizedAll)
+        } else {
+            prioritizedAll
+        }
+        val relayCircuits = if (includeRelayCircuits && !BuildConfig.LAN_ONLY && !routePeerId.isNullOrBlank() && PeerIdValidator.isLibp2pPeerId(routePeerId)) {
             relayCircuitAddressesForPeer(routePeerId)
         } else {
             emptyList()
@@ -12106,6 +12204,23 @@ open class MeshRepository(
         return out
     }
 
+    /**
+     * FIELD-CURE E2: true when [id] is one of THIS node's identity flavors
+     * (public key, identity_id, libp2p peer id) or resolves to one. Used to
+     * keep self-threads out of the conversation list.
+     */
+    fun isOwnIdentity(id: String): Boolean {
+        if (id.isBlank()) return false
+        val own = ownIdentityKeySet()
+        if (own.any { it.equals(id.trim(), ignoreCase = true) }) return true
+        val canonical = try {
+            canonicalContactId(id)
+        } catch (e: Exception) {
+            null
+        }
+        return canonical != null && own.any { it.equals(canonical, ignoreCase = true) }
+    }
+
     /** GHOST-IDENTITY-001 + SELF-AS-PEER-001: true when this ledger row must not resurrect as a node. */
     fun isGhostLedgerEntry(entry: uniffi.api.LedgerEntry): Boolean {
         val own = ownIdentityKeySet()
@@ -12839,7 +12954,7 @@ open class MeshRepository(
     fun startAllTransports() {
         ensureTransportManager()
         val settings = loadSettings()
-        transportManager?.startAll(enableMdns = settings.internetEnabled)
+        transportManager?.startAll(enableMdns = lanGateEnabled(settings))
     }
 
     /**

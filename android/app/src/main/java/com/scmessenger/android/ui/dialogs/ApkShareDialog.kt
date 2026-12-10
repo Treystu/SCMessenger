@@ -46,19 +46,31 @@ fun ApkShareDialog(
     var secondsRemaining by remember { mutableLongStateOf(900L) } // 15 mins default
 
     // Combined install payload (emit side): single-scan apk URL + version
-    // identity. SHA-256 slot stays null until the hash source lands.
-    // Round-trip self-check keeps parseInstallPayloadUri wired until the
-    // JoinMesh accept side lands.
-    val installPayloadUri = remember(downloadUrl) {
+    // identity + the real SHA-256 of the installed APK (perfection pass
+    // 2026-12-08), computed off the main thread. Receivers verify the
+    // downloaded APK against this hash before install
+    // (InstallPayload.verifyApkSha256); it is also displayed below the QR
+    // for manual comparison. Round-trip self-check keeps
+    // parseInstallPayloadUri wired on the emit side.
+    var apkSha256Hex by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        apkSha256Hex = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { ApkShareManager.computeInstalledApkSha256Hex(context) }
+                .onFailure { timber.log.Timber.w(it, "ApkShareDialog: failed to hash installed APK") }
+                .getOrNull()
+        }
+    }
+    val installPayloadUri = remember(downloadUrl, apkSha256Hex) {
         downloadUrl?.let {
             val uri = buildInstallPayloadUri(
                 apkUrl = it,
                 versionName = BuildConfig.VERSION_NAME,
                 versionCode = BuildConfig.VERSION_CODE,
-                sha256Hex = null
+                sha256Hex = apkSha256Hex
             )
-            if (parseInstallPayloadUri(uri) == null) {
-                timber.log.Timber.w("ApkShareDialog: built install payload failed to parse")
+            val parsed = parseInstallPayloadUri(uri)
+            if (parsed == null || (apkSha256Hex != null && parsed.sha256Hex != apkSha256Hex)) {
+                timber.log.Timber.w("ApkShareDialog: built install payload failed round-trip/hash check")
             }
             uri
         }
@@ -167,6 +179,16 @@ fun ApkShareDialog(
                                 textAlign = TextAlign.Center
                             )
 
+                            if (apkSha256Hex != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "SHA-256: $apkSha256Hex",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+
                             Spacer(modifier = Modifier.height(8.dp))
 
                             OutlinedButton(
@@ -186,7 +208,7 @@ fun ApkShareDialog(
 
                     val minutes = secondsRemaining / 60
                     val seconds = secondsRemaining % 60
-                    val timerStr = String.format("%02d:%02d", minutes, seconds)
+                    val timerStr = String.format(java.util.Locale.US, "%02d:%02d", minutes, seconds)
 
                     Text(
                         text = stringResource(R.string.apk_share_timer_active, timerStr),

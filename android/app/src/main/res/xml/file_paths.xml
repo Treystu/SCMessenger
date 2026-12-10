@@ -1,5 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
-    <files-path name="logs" path="." />
-    <cache-path name="cache" path="." />
+    <!-- Perfection pass 2026-12-08: narrowed from "." (whole files/cache
+         dirs) to the dedicated shared/ subdir. The only files ever served
+         through this provider are written into shared/ by their producers:
+         the diagnostics bundle (DiagnosticsShareController, cache then
+         files fallback) and the shareable APK copy (ApkShareManager,
+         cache). The FileLoggingTree log file itself is never served via
+         FileProvider, so exposing the whole files dir bought nothing. -->
+    <files-path name="logs" path="shared/" />
+    <cache-path name="cache" path="shared/" />
 </paths>

@@ -41,7 +41,7 @@ Qwen workers require a valid DashScope API key stored in the user profile direct
 - **Path**: `~/.config/scmorc/dashscope.env`
 - **Contents**:
   ```bash
-  DASHSCOPE_API_KEY=sk-your_dashscope_api_key_here
+  DASHSCOPE_API_KEY=${DASHSCOPE_API_KEY}
   ```
 - **Permission**: The launcher script sources this file at runtime to inject credentials.
 - **Quota Monitoring**: Model availability, enabled status, and remaining free quota limits are detailed in the [Qwen Model Quota Ledger](file:///c:/Users/SCM/Documents/GitHub/SCMessenger/docs/QWEN_QUOTA_LEDGER.md).

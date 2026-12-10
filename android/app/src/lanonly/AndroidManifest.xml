@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LAN-ONLY HARDENING OVERLAY (local clone only, audit 2026-12-08).
+     Applies to the lanonly flavor only; standard flavor is untouched.
+     1) CHANGE_NETWORK_STATE: zero references in app source
+        (audit-perm-usage.log) and no framework API in the app requires it.
+        CHANGE_WIFI_STATE was initially removed on the same evidence and
+        RESTORED the same day: lint proved WifiAwareManager.attach()
+        requires it (MissingPermission error, audit-lint-first.txt);
+        string-grep alone was insufficient evidence for that one.
+     2) androidx.compose.ui.tooling.PreviewActivity: Compose tooling
+        preview activity merged in from a library, exported=true with no
+        permission; not an app feature. Removed for lanonly. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"
+        tools:node="remove" />
+
+    <application>
+        <!-- tools:ignore MissingClass: in the RELEASE variant the Compose
+         tooling library is a debug-only dependency, so the class is
+         legitimately absent there and lint would flag the reference;
+         the removal node is what strips it from the DEBUG variant. -->
+    <activity android:name="androidx.compose.ui.tooling.PreviewActivity"
+            tools:node="remove"
+            tools:ignore="MissingClass" />
+    </application>
+</manifest>

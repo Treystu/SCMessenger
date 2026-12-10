@@ -132,7 +132,7 @@ class SmartTransportRouter {
             setHealth(peerId, transport, health)
             lastSuccessfulTransport[peerId] = transport
 
-            Timber.tag(TAG).i("Transport health updated: peer=${peerId.take(8)} transport=${transport.value} success_rate=${String.format("%.2f", health.successRate)} avg_latency=${String.format("%.0f", health.averageLatencyMs)}ms")
+            Timber.tag(TAG).i("Transport health updated: peer=${peerId.take(8)} transport=${transport.value} success_rate=${String.format(java.util.Locale.US, "%.2f", health.successRate)} avg_latency=${String.format(java.util.Locale.US, "%.0f", health.averageLatencyMs)}ms")
         }
     }
 
@@ -147,7 +147,7 @@ class SmartTransportRouter {
 
             setHealth(peerId, transport, health)
 
-            Timber.tag(TAG).w("Transport failure: peer=${peerId.take(8)} transport=${transport.value} error=${error ?: "unknown"} success_rate=${String.format("%.2f", health.successRate)}")
+            Timber.tag(TAG).w("Transport failure: peer=${peerId.take(8)} transport=${transport.value} error=${error ?: "unknown"} success_rate=${String.format(java.util.Locale.US, "%.2f", health.successRate)}")
         }
     }
 

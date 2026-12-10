@@ -73,15 +73,29 @@ object DiagnosticsShareController {
                 reason = "Could not resolve a FileProvider root for the diagnostics bundle"
             )
 
+            // FIELD-CURE E5: the previous version called startActivity on the
+            // APPLICATION context without FLAG_ACTIVITY_NEW_TASK. Android
+            // throws AndroidRuntimeException for that, the catch below turned
+            // it into a silent Failed, and the share sheet never appeared —
+            // the field-reported "export does not work". Fixes: launch from
+            // the caller's context, NEW_TASK on the chooser (legal from any
+            // context), and a ClipData entry so the read grant propagates to
+            // the app the user picks in the chooser.
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, shareTarget.uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = android.content.ClipData.newRawUri(
+                    "SCMessenger Diagnostics Bundle",
+                    shareTarget.uri
+                )
                 putExtra(Intent.EXTRA_SUBJECT, "SCMessenger Diagnostics Bundle")
             }
-            appContext.startActivity(
-                Intent.createChooser(intent, "Share Diagnostics Bundle")
-            )
+            val chooser = Intent.createChooser(intent, "Share Diagnostics Bundle").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(chooser)
             DiagnosticsShareResult.Started
         } catch (e: Exception) {
             // The share action must never take the app down: log and surface.
@@ -101,8 +115,11 @@ object DiagnosticsShareController {
      * crashing.
      */
     internal fun resolveShareTarget(context: Context, bundleText: String): ShareTarget? {
-        val cacheFile = File(context.cacheDir, BUNDLE_FILE_NAME)
-        val filesFile = File(context.filesDir, BUNDLE_FILE_NAME)
+        // Dedicated shared/ subdirs: file_paths.xml exposes only */shared
+        // to FileProvider (perfection pass 2026-12-08). The parentFile
+        // mkdirs below creates the subdir on first use.
+        val cacheFile = File(File(context.cacheDir, "shared"), BUNDLE_FILE_NAME)
+        val filesFile = File(File(context.filesDir, "shared"), BUNDLE_FILE_NAME)
         val authority = context.packageName + FILE_PROVIDER_AUTHORITY_SUFFIX
 
         for (candidate in listOf(cacheFile to CACHE_ROOT_NAME, filesFile to FILES_ROOT_NAME)) {

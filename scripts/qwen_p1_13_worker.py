@@ -1,6 +1,6 @@
 import urllib.request, json, os, re
 
-key = "sk-ws-H.YXMYHR.DVqB.MEUCIQD5eHzEkD6tQ0zdAx38ou06RCQNpAHhn9w11hc8yEBVGgIgeSUBtEFtyKEYnYBKzKS98i4D5lgjTjsQ6bfAWom6Zd4"
+key = os.environ.get("DASHSCOPE_API_KEY", "")  # credential removed 2026-12-08: set DASHSCOPE_API_KEY in environment
 base = "https://ws-2vzz894jwsk3t27r.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
 
 prompt = """

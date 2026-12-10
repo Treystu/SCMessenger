@@ -130,5 +130,15 @@ class MeshVpnService : VpnService() {
     companion object {
         const val ACTION_START = "com.scmessenger.android.service.VPN_START"
         const val ACTION_STOP = "com.scmessenger.android.service.VPN_STOP"
+
+        /**
+         * Census C-02 (#831): the intent that starts/stops this service.
+         * Before the cure, NOTHING in the app ever built or sent one — the
+         * Power Settings VPN toggle only persisted a boolean, so the
+         * service was unreachable and the toggle changed nothing. The
+         * toggle now sends these intents (see PowerSettingsScreen).
+         */
+        fun intent(context: android.content.Context, action: String): Intent =
+            Intent(context, MeshVpnService::class.java).setAction(action)
     }
 }

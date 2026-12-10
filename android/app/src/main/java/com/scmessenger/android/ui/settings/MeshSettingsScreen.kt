@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.compose.ui.res.stringResource
 import com.scmessenger.android.R
+import com.scmessenger.android.BuildConfig
 import com.scmessenger.android.ui.components.ErrorBanner
 import com.scmessenger.android.ui.components.WarningBanner
 import com.scmessenger.android.ui.viewmodels.SettingsViewModel
@@ -193,6 +194,9 @@ fun MeshSettingsScreen(
                         enabled = !isSaving
                     )
 
+                    // LAN-ONLY CUT: internet toggle hidden — LAN is always on
+                    // in this build and the toggle governed LAN transports.
+                    if (!BuildConfig.LAN_ONLY) {
                     SwitchSetting(
                         title = stringResource(R.string.mesh_settings_label_internet),
                         description = stringResource(R.string.mesh_settings_description_internet),
@@ -202,6 +206,7 @@ fun MeshSettingsScreen(
                         },
                         enabled = !isSaving
                     )
+                    }
                 }
 
                 // Discovery Settings

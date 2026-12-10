@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LAN-ONLY HARDENING OVERRIDE (local clone only, audit 2026-12-08).
+     Overrides the main network_security_config for the lanonly flavor:
+     cleartext is permitted NOWHERE, including the loopback/emulator-host
+     exemptions the main config grants for development tooling. App LAN
+     traffic is libp2p Noise over raw sockets and is not governed by this
+     config; no app code makes HTTP calls to loopback (audit evidence:
+     audit-perm-usage.log, localhost grep). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

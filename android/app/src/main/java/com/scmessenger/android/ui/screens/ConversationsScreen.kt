@@ -74,24 +74,24 @@ fun ConversationsScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            // Stats summary
-            stats?.let { historyStats ->
-                Card(
+            // Stats summary — FIELD-CURE E3: stats are derived in the
+            // ViewModel from the same message list rendered below (one
+            // home), so this header can never disagree with the list.
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp)
+            ) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp)
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        StatItem(stringResource(R.string.total), historyStats.totalMessages.toString())
-                        StatItem(stringResource(R.string.sent), historyStats.sentCount.toString())
-                        StatItem(stringResource(R.string.received), historyStats.receivedCount.toString())
-                        StatItem(stringResource(R.string.delivered), (historyStats.sentCount - historyStats.undeliveredCount).toString())
-                    }
+                    StatItem(stringResource(R.string.total), stats.total.toString())
+                    StatItem(stringResource(R.string.sent), stats.sent.toString())
+                    StatItem(stringResource(R.string.received), stats.received.toString())
+                    StatItem(stringResource(R.string.delivered), stats.delivered.toString())
                 }
             }
 
@@ -387,11 +387,12 @@ fun ConversationItem(
                             }
                         )
 
-                        if (undeliveredCount > 0 && lastMessage.direction == uniffi.api.MessageDirection.SENT) {
-                            Badge {
-                                Text(undeliveredCount.toString())
-                            }
-                        }
+                        // FIELD-CURE E3: no badge here. The old red badge
+                        // showed the UNDELIVERED count, which reads as an
+                        // unread badge on the user's own sent messages;
+                        // MessageRecord carries no read flag, so no truthful
+                        // unread count exists. Delivery state is shown as
+                        // the "Status: ..." text below instead.
                     }
 
                     if (lastMessage.direction == uniffi.api.MessageDirection.SENT) {

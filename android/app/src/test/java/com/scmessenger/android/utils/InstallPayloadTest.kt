@@ -118,6 +118,34 @@ class InstallPayloadTest {
     }
 
     @Test
+    fun `sha256HexOf matches the known abc vector`() {
+        // FIPS 180-4 example: SHA-256("abc")
+        val hex = sha256HexOf("abc".byteInputStream(Charsets.US_ASCII))
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            hex
+        )
+    }
+
+    @Test
+    fun `verifyApkSha256 accepts matching hash and rejects everything else`() {
+        val sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        val payload = InstallPayload(
+            apkUrl = "http://192.168.1.10:41235/scmessenger.apk",
+            versionName = "0.4.0",
+            versionCode = 15,
+            sha256Hex = sha
+        )
+        assertTrue(payload.verifyApkSha256(sha))
+        assertTrue(payload.verifyApkSha256(sha.uppercase()))
+        assertFalse(payload.verifyApkSha256("a".repeat(64)))
+        assertFalse(payload.verifyApkSha256("not-a-hash"))
+        assertFalse(payload.verifyApkSha256(null))
+        // A payload without a hash pins nothing: verification must fail closed.
+        assertFalse(payload.copy(sha256Hex = null).verifyApkSha256(sha))
+    }
+
+    @Test
     fun `apk url with port round-trips through encoding`() {
         val apkUrl = "http://10.0.0.5:32768/scmessenger.apk"
         val uri = buildInstallPayloadUri(

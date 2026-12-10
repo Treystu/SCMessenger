@@ -72,6 +72,13 @@ class WifiAwareTransport(
     }
 
     /**
+     * True once the transport has attached to WiFi Aware and discovery is
+     * running (data paths are then established automatically per discovered
+     * peer). False before attach, after an attach failure, and after stop().
+     */
+    fun isStarted(): Boolean = isRunning
+
+    /**
      * Start WiFi Aware transport.
      * Attaches to WiFi Aware, publishes and subscribes to SCMessenger service.
      */

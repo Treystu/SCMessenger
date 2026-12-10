@@ -1,8 +1,11 @@
 package com.scmessenger.android.transport.ble
 
 import android.annotation.TargetApi
+import android.Manifest
 import android.bluetooth.*
 import android.content.Context
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import android.os.Build
 import timber.log.Timber
 import java.io.InputStream
@@ -58,6 +61,22 @@ class BleL2capManager(
     private var listenGeneration = 0L
 
     /**
+     * BLUETOOTH_CONNECT runtime permission (API 31+). Follows the pattern
+     * used in BleGattServer/BleAdvertiser: below API 31 the legacy
+     * BLUETOOTH permission covers L2CAP; on 31+ the L2CAP server socket
+     * requires an explicit BLUETOOTH_CONNECT grant. Checked explicitly
+     * before listenUsingInsecureL2capChannel() (lint MissingPermission)
+     * and before createInsecureL2capChannel().
+     */
+    private fun hasBluetoothConnectPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.BLUETOOTH_CONNECT
+            ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    /**
      * Check if L2CAP is supported on this device.
      */
     fun isSupported(): Boolean {
@@ -76,6 +95,11 @@ class BleL2capManager(
         val adapter = bluetoothManager?.adapter
         if (adapter == null) {
             Timber.e("Bluetooth adapter not available")
+            return
+        }
+
+        if (!hasBluetoothConnectPermission()) {
+            Timber.w("BLUETOOTH_CONNECT permission missing; not starting L2CAP listener")
             return
         }
 
@@ -172,7 +196,21 @@ class BleL2capManager(
             serverSocket?.let { return it }
         }
 
-        val newSocket = adapter.listenUsingInsecureL2capChannel()
+        if (!hasBluetoothConnectPermission()) {
+            Timber.w("BLUETOOTH_CONNECT permission missing; cannot open L2CAP server socket")
+            return null
+        }
+
+        // Explicit SecurityException handling around the call as well as
+        // the permission check above: lint's MissingPermission check
+        // recognises the handled-SecurityException pattern (the same
+        // pattern that clears the connect() path below).
+        val newSocket = try {
+            adapter.listenUsingInsecureL2capChannel()
+        } catch (e: SecurityException) {
+            Timber.w("BLUETOOTH_CONNECT permission rejected opening L2CAP server socket (${describeFailure(e)})")
+            return null
+        }
 
         synchronized(listeningLock) {
             if (!isListening || listenGeneration != generation) {
@@ -265,6 +303,10 @@ class BleL2capManager(
         scope.launch {
             var socket: BluetoothSocket? = null
             try {
+                if (!hasBluetoothConnectPermission()) {
+                    Timber.w("BLUETOOTH_CONNECT permission missing; cannot open L2CAP channel to $deviceAddress")
+                    return@launch
+                }
                 val device = adapter.getRemoteDevice(deviceAddress)
                 socket = device.createInsecureL2capChannel(psm)
 

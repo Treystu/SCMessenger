@@ -36,6 +36,9 @@ class ConversationsViewModel @Inject constructor(
     // Grouped conversations (by peer)
     val conversations = messages.map { messageList ->
         messageList
+            // FIELD-CURE E2: our own identity never appears as a conversation
+            // thread, whatever flavor a record was stored under.
+            .filter { record -> !meshRepository.isOwnIdentity(record.peerId) }
             .groupBy { record ->
                 // One identity, one thread: fold public-key / identity_id /
                 // libp2p spellings of the same peer into a single group.
@@ -60,9 +63,17 @@ class ConversationsViewModel @Inject constructor(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
-    // Stats
-    private val _stats = MutableStateFlow<uniffi.api.HistoryStats?>(null)
-    val stats: StateFlow<uniffi.api.HistoryStats?> = _stats.asStateFlow()
+    // Stats — FIELD-CURE E3: DERIVED from the same messages flow that feeds
+    // the conversation list (one home). The old implementation loaded core
+    // HistoryStats once at init and never refreshed it, so the header sat at
+    // 0/0/0/0 while the list below showed live conversations.
+    val stats: StateFlow<com.scmessenger.android.utils.ConversationStats> =
+        messages.map { com.scmessenger.android.utils.ConversationStats.fromMessages(it) }
+            .stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(5000),
+                initialValue = com.scmessenger.android.utils.ConversationStats.fromMessages(emptyList())
+            )
 
     // Inbox count for badge display
     private val _inboxCount = MutableStateFlow(0u)
@@ -74,9 +85,17 @@ class ConversationsViewModel @Inject constructor(
 
     init {
         loadMessages()
-        loadStats()
         loadBlockedPeers()
         loadInboxCount()
+
+        // FIELD-CURE E2: when a peer/contact event lands (discovery, contact
+        // add/accept), reload so thread keys re-resolve and two flavors of
+        // the same human fold into one conversation.
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            MeshEventBus.peerEvents.collect {
+                loadMessages()
+            }
+        }
 
         // Listen for message updates (sent or received) to refresh the list
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -224,7 +243,6 @@ class ConversationsViewModel @Inject constructor(
             try {
                 meshRepository.clearHistory()
                 loadMessages()
-                loadStats()
 
                 Timber.i("All history cleared")
             } catch (e: Exception) {
@@ -357,22 +375,6 @@ class ConversationsViewModel @Inject constructor(
             } catch (e: Exception) {
                 if (!viewModelScope.isActive) return@launch
                 Timber.e(e, "Failed to load blocked peers")
-            }
-        }
-    }
-
-    /**
-     * Load message statistics.
-     */
-    private fun loadStats() {
-        viewModelScope.launch {
-            try {
-                val historyStats = meshRepository.getHistoryStats()
-                _stats.value = historyStats
-
-                Timber.d("Loaded stats: $historyStats")
-            } catch (e: Exception) {
-                Timber.e(e, "Failed to load stats")
             }
         }
     }

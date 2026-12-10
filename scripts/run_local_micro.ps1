@@ -4,7 +4,7 @@
 
 
 # 1. Trick Claude Code into thinking it has a valid Anthropic account
-$env:ANTHROPIC_API_KEY="sk-ant-dummy-key-for-local-ollama"
+$env:ANTHROPIC_API_KEY=[Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY')
 
 # 2. OVERRIDE THE ROGUE VRAM LIMIT (Forces 8k context instead of 131k!)
 $env:OLLAMA_CONTEXT_LENGTH="8192"

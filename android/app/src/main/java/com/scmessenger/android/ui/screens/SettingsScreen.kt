@@ -669,6 +669,8 @@ fun MeshSettingsSection(
                 enabled = !isLoading
             )
 
+            // LAN-ONLY CUT: internet toggle hidden (see MeshSettingsScreen).
+            if (!BuildConfig.LAN_ONLY) {
             SwitchPreference(
                 title = stringResource(R.string.settings_label_internet_relay),
                 subtitle = stringResource(R.string.settings_description_internet_relay),
@@ -676,6 +678,7 @@ fun MeshSettingsSection(
                 onCheckedChange = { onUpdateSetting { vm -> vm.updateInternetEnabled(it) } },
                 enabled = !isLoading
             )
+            }
         }
     }
 }

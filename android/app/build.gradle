@@ -148,6 +148,24 @@ android {
         }
     }
     
+    // LAN-ONLY CUT (local clone only, not upstream): product flavors.
+    // `lanonly` sets BuildConfig.LAN_ONLY=true. In that build the LAN gate
+    // (swarm start + mDNS/NSD + subnet probe, all on TCP/9001) is always ON
+    // and the user-facing internet toggle is hidden; settings.internetEnabled
+    // then governs only relay/DHT/internet features. `standard` is stock.
+    flavorDimensions 'edition'
+    productFlavors {
+        standard {
+            dimension 'edition'
+            buildConfigField "boolean", "LAN_ONLY", "false"
+        }
+        lanonly {
+            dimension 'edition'
+            buildConfigField "boolean", "LAN_ONLY", "true"
+            versionNameSuffix '-lanonly'
+        }
+    }
+
     buildTypes {
         release {
             // Shrinking + obfuscation (R8). proguard-rules.pro contains the

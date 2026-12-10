@@ -52,11 +52,34 @@ fun PowerSettingsScreen(
     val context = LocalContext.current
     val vpnModeEnabled by viewModel.vpnMode.collectAsState(initial = false)
 
+    // Census C-02 (#831): the VPN toggle must actually start/stop
+    // MeshVpnService. Before the cure it only persisted a boolean that
+    // nothing consumed, and no code anywhere sent the service an intent —
+    // the toggle changed nothing observable.
+    fun applyVpnMode(enabled: Boolean) {
+        viewModel.setVpnMode(enabled)
+        if (enabled) {
+            context.startService(
+                com.scmessenger.android.service.MeshVpnService.intent(
+                    context,
+                    com.scmessenger.android.service.MeshVpnService.ACTION_START
+                )
+            )
+        } else {
+            context.stopService(
+                com.scmessenger.android.service.MeshVpnService.intent(
+                    context,
+                    com.scmessenger.android.service.MeshVpnService.ACTION_STOP
+                )
+            )
+        }
+    }
+
     val vpnLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            viewModel.setVpnMode(true)
+            applyVpnMode(true)
         }
     }
 
@@ -276,10 +299,10 @@ fun PowerSettingsScreen(
                                 if (intent != null) {
                                     vpnLauncher.launch(intent)
                                 } else {
-                                    viewModel.setVpnMode(true)
+                                    applyVpnMode(true)
                                 }
                             } else {
-                                viewModel.setVpnMode(false)
+                                applyVpnMode(false)
                             }
                         }
                     )

@@ -53,11 +53,40 @@ object ApkShareManager {
      */
     fun prepareShareableApk(context: Context): File {
         val sourceApk = getInstalledApkFile(context)
-        val targetApk = File(context.cacheDir, "scmessenger-v0.4.0.apk")
+        // Dedicated shared/ subdir: file_paths.xml exposes only cache/shared
+        // to FileProvider (perfection pass 2026-12-08), not the whole cache.
+        val sharedDir = File(context.cacheDir, "shared").apply { mkdirs() }
+        val targetApk = File(sharedDir, "scmessenger-v0.4.0.apk")
         if (!targetApk.exists() || targetApk.length() != sourceApk.length()) {
             sourceApk.copyTo(targetApk, overwrite = true)
         }
         return targetApk
+    }
+
+    /**
+     * SHA-256 (lowercase hex) of [file]. Used to populate the install
+     * payload's hash slot with the real hash of the APK being served.
+     */
+    fun computeSha256Hex(file: File): String = FileInputStream(file).use { sha256HexOf(it) }
+
+    /** SHA-256 of the installed (running) APK -- the file the host serves. */
+    fun computeInstalledApkSha256Hex(context: Context): String =
+        computeSha256Hex(getInstalledApkFile(context))
+
+    /**
+     * Verify a downloaded APK file against the hash from an install
+     * payload before it is offered for install. False on any mismatch,
+     * missing hash, or unreadable file.
+     */
+    fun verifyApkFileSha256(file: File, expectedSha256Hex: String?): Boolean {
+        val expected = expectedSha256Hex?.trim()?.lowercase() ?: return false
+        if (!expected.matches(Regex("^[0-9a-f]{64}$"))) return false
+        return try {
+            computeSha256Hex(file) == expected
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to hash APK file for verification")
+            false
+        }
     }
 
     /**
@@ -78,7 +107,14 @@ object ApkShareManager {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 putExtra(Intent.EXTRA_SUBJECT, "SCMessenger Android App")
             }
-            context.startActivity(Intent.createChooser(intent, "Share SCMessenger App"))
+            // FIELD-CURE E5: NEW_TASK so the chooser also launches when the
+            // caller context is not an Activity (same defect class as the
+            // diagnostics share fix).
+            val chooser = Intent.createChooser(intent, "Share SCMessenger App").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(chooser)
         } catch (e: Exception) {
             Timber.e(e, "Failed to share APK via system intent")
         }

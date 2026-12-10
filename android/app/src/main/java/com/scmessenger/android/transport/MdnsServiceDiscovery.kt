@@ -110,6 +110,33 @@ class MdnsServiceDiscovery(
 
         /** Settle time between stopping and restarting NSD discovery (not a scan interval). */
         private const val RESTART_SETTLE_MS = 500L
+
+        /**
+         * Census C-01 (#831): build the canonical pinned multiaddr for a
+         * resolved LAN peer, in the address family of the host literal.
+         *
+         * The previous code always emitted "/ip4/$host/..." using the FIRST
+         * address NSD returned. On API 34+ that address is frequently an
+         * IPv6 literal, which produced a malformed multiaddr
+         * ("/ip4/fe80::.../tcp/...") that no dialer can parse — the peer
+         * was discovered and then silently undialable. The family is now
+         * chosen from the literal itself, and the caller prefers an IPv4
+         * address when NSD offers both.
+         */
+        internal fun lanMultiaddrFor(host: String, port: Int, peerId: String): String {
+            val family = if (host.contains(':')) "ip6" else "ip4"
+            return "/$family/$host/tcp/$port/p2p/$peerId"
+        }
+
+        /**
+         * Pick the NSD host address to dial: the first IPv4 address when
+         * one is offered (the farm LAN is IPv4 and the mesh's addressing is
+         * best exercised there), otherwise the first address of any family.
+         */
+        internal fun preferredHostAddress(
+            addresses: List<java.net.InetAddress>
+        ): java.net.InetAddress? =
+            addresses.firstOrNull { it is java.net.Inet4Address } ?: addresses.firstOrNull()
     }
 
     /**
@@ -359,17 +386,23 @@ class MdnsServiceDiscovery(
 
         // Build LAN address for SwarmBridge dial:
         // Extract host from resolved service (API-level aware)
-        // host is deprecated in API 33; use hostAddresses instead
-        val host = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            resolvedInfo.hostAddresses.firstOrNull()?.hostAddress
+        // host is deprecated in API 33; use hostAddresses instead.
+        // C-01: prefer an IPv4 address when NSD offers several, and build
+        // the multiaddr in the chosen address's own family (see
+        // lanMultiaddrFor) — the first NSD address is often IPv6, which
+        // the old code embedded into an /ip4/ multiaddr.
+        val chosenAddress = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            preferredHostAddress(resolvedInfo.hostAddresses)
         } else {
-            resolvedInfo.host?.hostAddress
+            @Suppress("DEPRECATION")
+            resolvedInfo.host
         }
+        val host = chosenAddress?.hostAddress
         val port = resolvedInfo.port
 
         if (host != null && port > 0) {
             // Build canonical pinned multiaddr so downstream dialers can verify identity.
-            val multiaddr = "/ip4/$host/tcp/$port/p2p/$peerId"
+            val multiaddr = lanMultiaddrFor(host, port, peerId)
             Timber.i("mDNS: LAN peer resolved $peerId -> $multiaddr -- notifying for SwarmBridge dial")
             onLanPeerResolved?.invoke(peerId, host, port, multiaddr)
         }
