@@ -65,10 +65,18 @@ class LogDeduperTest {
             val suffix = i.toString().map { 'g' + it.digitToInt() }.joinToString("")
             d.evaluate(debug, "mDNS key${suffix}x event", 0)
         }
-        assertTrue(d.trackedKeyCount() > 64)
+        // No count cap: a fresh key is still tracked (its repeat is suppressed).
+        assertFalse(d.evaluate(debug, "mDNS keygx event", 1000).emit)
+        // Give that key a suppressed history, then let every key go idle.
+        for (t in 2..6) assertFalse(d.evaluate(debug, "mDNS keygx event", t * 1000L).emit)
         // Past 2x refresh with no sightings, the next sweep drops them all.
         d.evaluate(debug, "Mesh Stats: peers=1", 700_000)
-        assertEquals(1, d.trackedKeyCount())
+        // Behavioral proof of eviction: the key emits as a FIRST sighting —
+        // no suppression summary, because its accumulated suppression state
+        // is gone. Had it survived, the emit would carry that summary.
+        val after = d.evaluate(debug, "mDNS keygx event", 700_001)
+        assertTrue(after.emit)
+        assertNull(after.summary)
     }
 
     @Test
@@ -77,7 +85,12 @@ class LogDeduperTest {
         val m = "Mesh Stats: peers=1"
         assertTrue(d.evaluate(debug, m, 0).emit)
         for (t in 1..11) assertFalse(d.evaluate(debug, m, t * 25_000L).emit)
-        assertEquals(1, d.trackedKeyCount())
+        // The key stayed active, so it is not evicted: at the refresh
+        // boundary it emits WITH its suppression summary (state survived).
+        val next = d.evaluate(debug, m, 300_000)
+        assertTrue(next.emit)
+        assertNotNull(next.summary)
+        assertTrue(next.summary!!.contains("suppressed=11"))
     }
 
     @Test
@@ -86,9 +99,10 @@ class LogDeduperTest {
         d.evaluate(debug, "Mesh Stats: peers=1", 0)
         d.trimMemory()
         d.trimMemory()
-        assertEquals(0, d.trackedKeyCount())
-        // Tracking resumes cleanly: first sighting emits again.
+        // Tracking was dropped: the same line emits again as a first
+        // sighting (had the state survived, it would be rate-limited).
         assertTrue(d.evaluate(debug, "Mesh Stats: peers=1", 1).emit)
-        assertEquals(1, d.trackedKeyCount())
+        // And tracking resumed: an immediate repeat is suppressed again.
+        assertFalse(d.evaluate(debug, "Mesh Stats: peers=1", 2).emit)
     }
 }

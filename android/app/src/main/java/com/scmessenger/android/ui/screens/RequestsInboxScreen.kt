@@ -150,8 +150,11 @@ private fun RequestItem(
 
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
+                            // FIELD-LOG CURE L6 (#831): a request from an
+                            // unnamed peer shows the honest peer-<first 8>
+                            // placeholder, not the raw truncated hash.
                             text = request.nickname?.takeIf { it.isNotBlank() }
-                                ?: request.peerId.take(12) + "...",
+                                ?: com.scmessenger.android.utils.syntheticPeerLabel(request.peerId),
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )

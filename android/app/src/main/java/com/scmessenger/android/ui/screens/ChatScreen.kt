@@ -26,6 +26,7 @@ import androidx.compose.ui.res.stringResource
 import uniffi.api.*
 import com.scmessenger.android.R
 import com.scmessenger.android.utils.displayName
+import com.scmessenger.android.utils.displayNameOrUnnamed
 import com.scmessenger.android.utils.toEpochMillis
 import com.scmessenger.android.utils.inCausalOrder
 import com.scmessenger.android.ui.viewmodels.ConversationsViewModel
@@ -129,9 +130,12 @@ fun ChatScreen(
         viewModel.isPeerAvailable(normalizedPeerId)
     }
 
-    val idFallback = conversationId.take(12) + "..."
+    // FIELD-LOG CURE L6 (#831): no name exchanged yet -> the honest
+    // unnamed-peer placeholder (peer-<first 8>), never the raw truncated
+    // identity hash presented as a name.
     // Dual-nickname: localNickname primary, chosen nickname in parens.
-    val displayName = contact?.displayName(idFallback) ?: idFallback
+    val displayName = contact?.displayNameOrUnnamed(conversationId)
+        ?: com.scmessenger.android.utils.syntheticPeerLabel(conversationId)
     val localNickname = contact?.localNickname?.trim().orEmpty()
     val federatedNickname = contact?.nickname?.trim().orEmpty()
 
@@ -359,26 +363,28 @@ fun ChatScreen(
 
                             Timber.d("SEND: Processing message send, contentLength=${messageToSend.length}")
 
-                            // Wire clearInput into post-send callback
-                            val originalInput = inputText
+                            // FIELD-LOG CURE L3 (#831): the send is owned by
+                            // the ViewModel's scope, never by this composition
+                            // scope. The previous coroutineScope.launch here
+                            // let leaving the screen cancel the repository
+                            // send mid-flight (LeftCompositionCancellation-
+                            // Exception, field log 2026-12-10 12:00:32); the
+                            // message survived only via the core outbox.
                             chatViewModel.clearInput()
                             Timber.d("SEND: Input cleared immediately for instant feedback")
-
-                            coroutineScope.launch {
-                                try {
-                                    Timber.d("SEND: Launching sendMessage coroutine")
-                                    val success = viewModel.sendMessage(conversationId, messageToSend)
-                                    Timber.d("SEND: Message sent, success=$success")
-                                    if (success) {
-                                        // Scroll to bottom to show new message (Column+verticalScroll)
-                                        if (chatMessages.isNotEmpty()) {
+                            val originalInput = messageToSend
+                            viewModel.sendMessageFromUi(conversationId, messageToSend) { success ->
+                                Timber.d("SEND: Message sent, success=$success")
+                                if (success) {
+                                    // Scroll to bottom to show new message (Column+verticalScroll)
+                                    if (chatMessages.isNotEmpty()) {
+                                        coroutineScope.launch {
                                             try {
                                                 scrollState.animateScrollTo(scrollState.maxValue)
                                             } catch (_: Exception) {}
                                         }
                                     }
-                                } catch (e: Exception) {
-                                    Timber.e(e, "SEND: Failed to send message")
+                                } else {
                                     // Restore input if send failed
                                     chatViewModel.updateInputText(originalInput)
                                 }

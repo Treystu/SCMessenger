@@ -58,18 +58,4 @@ object GhostIdentityGate {
 
         return false
     }
-
-    /** Convenience for UI online-authority: never let a ghost be online. */
-    fun shouldRenderAsNode(
-        peerId: String?,
-        publicKey: String?,
-        multiaddr: String?,
-        successCount: UInt?,
-        failureCount: UInt?,
-        isCurrentlyDiscovered: Boolean,
-        ownLanAddrs: Set<String> = emptySet(),
-    ): Boolean {
-        if (isCurrentlyDiscovered) return true
-        return !isGhost(peerId, publicKey, multiaddr, successCount, failureCount, ownLanAddrs)
-    }
 }

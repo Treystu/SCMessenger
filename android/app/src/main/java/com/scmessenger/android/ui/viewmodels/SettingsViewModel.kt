@@ -812,8 +812,13 @@ class SettingsViewModel @Inject constructor(
      * data.
      */
     sealed class DiagnosticsBundleResult {
-        /** A real bundle, assembled from live repository data. Safe to share. */
-        data class Ready(val bundleText: String) : DiagnosticsBundleResult()
+        /**
+         * A real bundle, assembled from live repository data. Safe to share.
+         * [logFilePath] is the raw diagnostics log file itself, attached
+         * alongside the bundle text by the share path so the recipient gets
+         * the complete log byte-for-byte as well as embedded in the bundle.
+         */
+        data class Ready(val bundleText: String, val logFilePath: String) : DiagnosticsBundleResult()
 
         /** No bundle was produced. [reason] is shown to the user as-is. */
         data class Blocked(val reason: String) : DiagnosticsBundleResult()
@@ -835,7 +840,7 @@ class SettingsViewModel @Inject constructor(
 
     /**
      * ANR FIX (P0_ANDROID_017): Build diagnostics bundle asynchronously.
-     * All blocking I/O operations (exportDiagnostics, getPendingOutboxCount, getDiagnosticsLogs)
+     * All blocking I/O operations (exportDiagnostics, getPendingOutboxCount, getCompleteDiagnosticsLogs)
      * are moved to IO dispatcher to prevent UI thread blocking.
      *
      * HONEST-EXPORT CURE (#830): this previously returned an unconditional
@@ -843,11 +848,28 @@ class SettingsViewModel @Inject constructor(
      * disabled.") in EVERY mode — it never read the DiscoveryMode and never
      * called the repository, so the shared "bundle" was fake. It now
      * assembles a real bundle from exportDiagnosticsAsync() + the pending
-     * outbox count + getDiagnosticsLogs(). PARANOID mode blocks the export
+     * outbox count + the COMPLETE diagnostics log
+     * (getCompleteDiagnosticsLogs(), uncapped — FIELD-LOG CURE L1).
+     * PARANOID mode blocks the export
      * unless the user gave the one-time in-app confirmation
      * ([exportOnceConfirmed]); a blocked export returns
      * [DiagnosticsBundleResult.Blocked] and produces NO bundle text.
      */
+    /**
+     * FIELD-LOG CURE L1/item 2 (#830): the export gate's single authority is
+     * the PERSISTED DiscoveryMode, read fresh here — the same read
+     * [buildTesterDiagnosticsBundle] makes. The Diagnostics screen asks this
+     * before deciding whether to show the Paranoid confirmation, so a stale
+     * in-memory settings state can never interpose a dialog (or skip one)
+     * against the mode the device actually runs. In NORMAL/CAUTIOUS this is
+     * false and the export proceeds first try with no gate at all.
+     */
+    suspend fun isParanoidExportGateActive(): Boolean {
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            currentDiscoveryMode() == uniffi.api.DiscoveryMode.PARANOID
+        }
+    }
+
     suspend fun buildTesterDiagnosticsBundle(exportOnceConfirmed: Boolean = false): DiagnosticsBundleResult {
         return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val mode = currentDiscoveryMode()
@@ -859,15 +881,21 @@ class SettingsViewModel @Inject constructor(
             }
             val diagnosticsJson = meshRepository.exportDiagnosticsAsync()
             val pendingOutboxCount = meshRepository.getPendingOutboxCount()
-            val recentLogs = meshRepository.getDiagnosticsLogs(DIAGNOSTICS_BUNDLE_LOG_LIMIT)
+            // FIELD-LOG CURE L1 (#830): the bundle carries ALL the logs —
+            // the complete diagnostics log, not a capped excerpt. The old
+            // getDiagnosticsLogs(500) ceiling silently truncated exactly
+            // the field evidence the export exists to transport.
+            val completeLogs = meshRepository.getCompleteDiagnosticsLogs()
             DiagnosticsBundleResult.Ready(
                 bundleText = assembleDiagnosticsBundle(
                     generatedAtEpochMs = System.currentTimeMillis(),
                     discoveryMode = mode,
                     pendingOutboxCount = pendingOutboxCount,
                     diagnosticsJson = diagnosticsJson,
-                    recentLogs = recentLogs
-                )
+                    completeLogs = completeLogs.text,
+                    logLineCount = completeLogs.lineCount
+                ),
+                logFilePath = meshRepository.getDiagnosticsLogPath()
             )
         }
     }
@@ -1223,21 +1251,25 @@ class SettingsViewModel @Inject constructor(
     }
 }
 
-/** Number of recent diagnostics log lines included in a tester bundle. */
-internal const val DIAGNOSTICS_BUNDLE_LOG_LIMIT = 500
-
 /**
  * HONEST-EXPORT CURE (#830): assemble the tester diagnostics bundle text from
  * its three real ingredients — the core diagnostics JSON, the pending outbox
- * count, and the recent diagnostics logs. Pure function of its inputs so the
+ * count, and the diagnostics logs. Pure function of its inputs so the
  * format is pinned by unit tests; the ViewModel supplies live values.
+ *
+ * FIELD-LOG CURE L1 (#830): the log section carries the COMPLETE diagnostics
+ * log ([logLineCount] lines, uncapped) — the export is the iteration
+ * transport between the farm testers, and a capped excerpt silently dropped
+ * exactly the evidence it exists to carry. The share path additionally
+ * attaches the raw log file itself alongside this bundle.
  */
 internal fun assembleDiagnosticsBundle(
     generatedAtEpochMs: Long,
     discoveryMode: uniffi.api.DiscoveryMode,
     pendingOutboxCount: Int,
     diagnosticsJson: String,
-    recentLogs: String
+    completeLogs: String,
+    logLineCount: Int
 ): String {
     val generatedAt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", java.util.Locale.US)
         .format(java.util.Date(generatedAtEpochMs))
@@ -1255,8 +1287,8 @@ internal fun assembleDiagnosticsBundle(
         appendLine("== Core Diagnostics JSON ==")
         appendLine(diagnosticsJson)
         appendLine()
-        appendLine("== Recent Diagnostics Logs (last $DIAGNOSTICS_BUNDLE_LOG_LIMIT) ==")
-        append(recentLogs)
+        appendLine("== Diagnostics Logs (complete: $logLineCount lines, uncapped) ==")
+        append(completeLogs)
         appendLine()
     }
 }

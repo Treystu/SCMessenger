@@ -208,7 +208,16 @@ class TransportStatusMonitor internal constructor(
             Timber.w(e, "TransportStatusMonitor: local peer counts unavailable")
             emptyMap()
         }
-        for (kind in listOf("ble", "wifi_direct", "wifi_aware", "mdns")) {
+        // FIELD-LOG CURE L5 (#831): the periodic peer-count lines cover the
+        // farm profile only in a LAN_ONLY build — out-of-profile kinds are
+        // not reported at all, so a fresh log's transport section shows
+        // LAN (mdns/tcp) + BLE and nothing else.
+        val kinds = if (com.scmessenger.android.BuildConfig.LAN_ONLY) {
+            listOf("ble", "mdns")
+        } else {
+            listOf("ble", "wifi_direct", "wifi_aware", "mdns")
+        }
+        for (kind in kinds) {
             val n = local[kind] ?: 0
             val state = if (n > 0) "connected" else (TransportStatus.lastState(kind) ?: "available")
             TransportStatus.reportPeerCount(kind, state, n, "periodic swarm_total_$swarm")
@@ -272,6 +281,9 @@ internal class AndroidTransportStatusHooks(private val context: Context) : Trans
     }
 
     private fun probeWifiDirect() {
+        // FIELD-LOG CURE L5 (#831): out of profile in LAN_ONLY builds — the
+        // transport never starts, so it is never probed or reported.
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY) return
         try {
             if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_DIRECT)) {
                 TransportStatus.report("wifi_direct", "unavailable", "no hardware feature")
@@ -295,6 +307,9 @@ internal class AndroidTransportStatusHooks(private val context: Context) : Trans
     }
 
     private fun probeWifiAware() {
+        // FIELD-LOG CURE L5/L4 (#831): out of profile in LAN_ONLY builds —
+        // never starts, never probed, never reported available.
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY) return
         try {
             if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)) {
                 TransportStatus.report("wifi_aware", "unavailable", "no hardware feature")
@@ -315,6 +330,12 @@ internal class AndroidTransportStatusHooks(private val context: Context) : Trans
 
     /** Cellular state from ConnectivityManager network capabilities. */
     override fun probeCellular() {
+        // FIELD-LOG CURE L5 (#831): cellular is an internet transport and
+        // out of profile in LAN_ONLY builds — the field log showed it
+        // reporting "connected / validated internet" on the farm build.
+        // It is never probed or reported there; the phone's cellular radio
+        // state is not a mesh transport in the farm profile.
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY) return
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm == null) {

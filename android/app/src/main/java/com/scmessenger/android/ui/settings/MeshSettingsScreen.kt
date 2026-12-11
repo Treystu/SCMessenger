@@ -174,6 +174,12 @@ fun MeshSettingsScreen(
                         enabled = !isSaving
                     )
 
+                    // FIELD-LOG CURE L5 (#831): WiFi Aware / WiFi Direct are
+                    // out of profile in the LAN_ONLY farm build — their
+                    // settings are absent there, exactly like the internet
+                    // toggle below (the transports never start; a visible
+                    // switch would be a dead control).
+                    if (!BuildConfig.LAN_ONLY) {
                     SwitchSetting(
                         title = stringResource(R.string.settings_label_wifi_aware),
                         description = stringResource(R.string.mesh_settings_description_wifi_aware),
@@ -193,6 +199,7 @@ fun MeshSettingsScreen(
                         },
                         enabled = !isSaving
                     )
+                    }
 
                     // LAN-ONLY CUT: internet toggle hidden — LAN is always on
                     // in this build and the toggle governed LAN transports.

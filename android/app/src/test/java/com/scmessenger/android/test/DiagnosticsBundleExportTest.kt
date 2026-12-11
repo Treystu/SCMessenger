@@ -8,6 +8,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,7 +83,8 @@ class DiagnosticsBundleExportTest {
         every { repository.serviceState } returns MutableStateFlow(uniffi.api.ServiceState.STOPPED)
         coEvery { repository.exportDiagnosticsAsync() } returns diagnosticsJson
         coEvery { repository.getPendingOutboxCount() } returns 2
-        every { repository.getDiagnosticsLogs(any()) } returns logText
+        every { repository.getCompleteDiagnosticsLogs() } returns
+            MeshRepository.DiagnosticsLogContent(logText, 2)
 
         every { preferences.identityNickname } returns kotlinx.coroutines.flow.flowOf(null)
         every { preferences.serviceAutoStart } returns MutableStateFlow(false)
@@ -140,7 +142,7 @@ class DiagnosticsBundleExportTest {
         // A blocked export must not assemble (or fake) a bundle.
         coVerify(exactly = 0) { repository.exportDiagnosticsAsync() }
         coVerify(exactly = 0) { repository.getPendingOutboxCount() }
-        coVerify(exactly = 0) { repository.getDiagnosticsLogs(any()) }
+        verify(exactly = 0) { repository.getCompleteDiagnosticsLogs() }
     }
 
     @Test
@@ -154,5 +156,58 @@ class DiagnosticsBundleExportTest {
         assertTrue(bundle.contains("pending_outbox=2"))
         assertTrue(bundle.contains("Discovery mode: PARANOID"))
         assertFalse(bundle.contains("Paranoid Mode active: Telemetry and diagnostic exports disabled."))
+    }
+
+    /**
+     * FIELD-LOG CURE L1 (#830): the export is the Lucas-Xander iteration
+     * transport, so the bundle must carry the COMPLETE diagnostics log. The
+     * pre-cure code path capped the log at 500 lines. A seeded log far
+     * longer than the old cap must appear whole: first line, LAST line, and
+     * the full line count in the section header — no truncation.
+     */
+    @Test
+    fun `bundle carries the complete log beyond the old 500 line cap`() = runTest {
+        currentMode = uniffi.api.DiscoveryMode.NORMAL
+        val lineCount = 1200
+        val longLog = (1..lineCount).joinToString("\n") { i ->
+            "2026-12-10 09:00:%02d I/Mesh: seeded log line %d".format(i % 60, i)
+        }
+        every { repository.getCompleteDiagnosticsLogs() } returns
+            MeshRepository.DiagnosticsLogContent(longLog, lineCount)
+
+        val result = viewModel().buildTesterDiagnosticsBundle()
+        val ready = result as? SettingsViewModel.DiagnosticsBundleResult.Ready
+        assertTrue("Normal mode must produce a Ready bundle, was $result", ready != null)
+        val bundle = ready!!.bundleText
+        assertTrue(
+            "bundle header must state the complete line count",
+            bundle.contains("== Diagnostics Logs (complete: 1200 lines, uncapped) ==")
+        )
+        assertTrue("first seeded line must be present", bundle.contains("seeded log line 1"))
+        assertTrue(
+            "LAST seeded line must be present (no truncation at the old cap)",
+            bundle.contains("seeded log line 1200")
+        )
+    }
+
+    /**
+     * FIELD-LOG CURE L2/register (#830): the owner's device runs
+     * discoveryMode=NORMAL. The Diagnostics screen consults
+     * isParanoidExportGateActive() (a fresh persisted-mode read) before
+     * sharing: in NORMAL it must report NO gate, so the export proceeds
+     * first try with no confirmation; in PARANOID it must report the gate.
+     */
+    @Test
+    fun `paranoid gate is inactive in normal mode and active in paranoid mode`() = runTest {
+        currentMode = uniffi.api.DiscoveryMode.NORMAL
+        assertFalse(
+            "NORMAL mode must have no export gate (first-try export)",
+            viewModel().isParanoidExportGateActive()
+        )
+        currentMode = uniffi.api.DiscoveryMode.PARANOID
+        assertTrue(
+            "PARANOID mode must report the export gate",
+            viewModel().isParanoidExportGateActive()
+        )
     }
 }

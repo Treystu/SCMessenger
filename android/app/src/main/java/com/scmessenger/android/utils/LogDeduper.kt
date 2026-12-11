@@ -40,10 +40,6 @@ class LogDeduper(
         lastSweepMs = Long.MIN_VALUE
     }
 
-    /** Number of tracked keys; for tests and diagnostics. */
-    @Synchronized
-    fun trackedKeyCount(): Int = states.size
-
     private fun sweepIdle(nowMs: Long) {
         if (lastSweepMs != Long.MIN_VALUE && nowMs - lastSweepMs < refreshIntervalMs) return
         lastSweepMs = nowMs

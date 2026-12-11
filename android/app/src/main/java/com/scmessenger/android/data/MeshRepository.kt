@@ -4681,7 +4681,14 @@ open class MeshRepository(
     private fun startPeriodicStatsUpdate() {
         repoScope.launch {
             while (isActive) {
-                kotlinx.coroutines.delay(5000) // Update every 5 seconds
+                // FIELD-LOG CURE L9 (#831): was 5 s. This loop's only product
+                // is human-facing counters (service stats StateFlow + address
+                // snapshots for the Mesh/Dashboard screens); delivery state
+                // is event-driven elsewhere, so a 5 s FFI poll was pure log
+                // noise and battery cost (field log: Mesh_Stats dedup
+                // suppressions at ~129 per 300 s across the polling paths).
+                // 15 s keeps the screens fresh at a third of the rate.
+                kotlinx.coroutines.delay(15_000) // Update every 15 seconds
                 updateStats()
             }
         }
@@ -6760,10 +6767,6 @@ open class MeshRepository(
         }
     }
 
-    fun getHistoryStats(): uniffi.api.HistoryStats? {
-        return historyManager?.stats()
-    }
-
     fun getMessageCount(): UInt {
         return historyManager?.count() ?: 0u
     }
@@ -7953,6 +7956,17 @@ open class MeshRepository(
 
         val settings = loaded ?: getDefaultSettings()
 
+        // FIELD-LOG CURE L5 (#831): in a LAN_ONLY build the farm profile is
+        // applied to EVERY loaded settings value — internet / WiFi Aware /
+        // WiFi Direct off — and the P0_TRANSPORT_002 auto-upgrade below must
+        // never re-enable out-of-profile transports. The field log showed
+        // internetEnabled=true in the loaded settings of the LAN-only build;
+        // this fence is why that cannot recur: loadSettings is the single
+        // read path for settings across the app.
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY) {
+            return com.scmessenger.android.utils.LanOnlyPolicy.farmProfileSettings(settings)
+        }
+
         // Auto-upgrade WiFi settings for existing identities
         // (P0_TRANSPORT_002: Enable WiFi Aware/Direct discovery on all installations)
         if (!settings.wifiAwareEnabled || !settings.wifiDirectEnabled) {
@@ -7976,7 +7990,7 @@ open class MeshRepository(
      * Get the default mesh settings from the Rust core.
      */
     fun getDefaultSettings(): uniffi.api.MeshSettings {
-        return settingsManager?.defaultSettings()
+        val defaults = settingsManager?.defaultSettings()
             ?: uniffi.api.MeshSettings(
                 relayEnabled = true,
                 maxRelayBudget = 200u,
@@ -7999,6 +8013,13 @@ open class MeshRepository(
                 badgeEnabled = true,
                 requirePq = false,
             )
+        // FIELD-LOG CURE L5 (#831): defaults are fenced by the farm profile
+        // too — a fresh install on a LAN_ONLY build starts inside the profile.
+        return if (com.scmessenger.android.BuildConfig.LAN_ONLY) {
+            com.scmessenger.android.utils.LanOnlyPolicy.farmProfileSettings(defaults)
+        } else {
+            defaults
+        }
     }
 
     fun saveSettings(settings: uniffi.api.MeshSettings) {
@@ -11464,7 +11485,17 @@ open class MeshRepository(
         val proven = (ledgerManager?.getPreferredRelays(MAX_SETTINGS_RELAYS) ?: emptyList())
             .map { it.multiaddr }
         val seeds = getSeedAddresses(MAX_BOOTSTRAP_SEEDS.toUInt()).map { it.multiaddr }
-        return mergeBootstrapCandidates(proven, seeds)
+        val merged = mergeBootstrapCandidates(proven, seeds)
+        // FIELD-LOG CURE L5 (#831): every bootstrap path that consumes this
+        // list dials through SwarmBridge directly, bypassing
+        // MeshRepository.dial()'s LAN_ONLY policy — so the policy is applied
+        // at this single source. In a LAN_ONLY build, bootstrap candidates
+        // are LAN addresses only; internet relay candidates are never dialed.
+        return if (BuildConfig.LAN_ONLY) {
+            com.scmessenger.android.utils.LanOnlyPolicy.filterLanDialAddresses(merged)
+        } else {
+            merged
+        }
     }
 
     /**
@@ -11486,6 +11517,11 @@ open class MeshRepository(
      * stays invisible forever after restart. Ghosts stay filtered.
      */
     private fun getPublicInternetRelayRoutes(): List<Pair<String, String>> {
+        // FIELD-LOG CURE L5 (#831): public internet relay routes are out of
+        // profile in a LAN_ONLY build — no internet relays are dialed, on
+        // any network type (the farm phone has a live cellular radio, which
+        // must not turn the farm build into an internet client).
+        if (BuildConfig.LAN_ONLY) return emptyList()
         val proven = (ledgerManager?.getPreferredRelays(MAX_SETTINGS_RELAYS) ?: emptyList())
             .map { Triple(it.multiaddr, it.peerId, it.publicKey) }
         val seeds = getSeedAddresses(MAX_BOOTSTRAP_SEEDS.toUInt())
@@ -11565,7 +11601,8 @@ open class MeshRepository(
             networkDetector.networkType.value, isCellular, transportPriority)
 
         // Build the candidate list from proven ledger relays plus the seed
-        // tier (see getBootstrapCandidateAddresses). Do not hardcode an
+        // tier (see getBootstrapCandidateAddresses — already LAN-filtered at
+        // the source in LAN_ONLY builds). Do not hardcode an
         // endpoint: a fresh install legitimately has no candidates until
         // invite/QR, LAN discovery, or a successful ledger exchange supplies
         // one. The previous empty list made every periodic bootstrap pass a
@@ -11681,9 +11718,19 @@ open class MeshRepository(
         val nowMs = System.currentTimeMillis()
         if (bootstrapGate.tryBegin(nowMs, honourBackoff = false) == BootstrapGate.DENIED) return
 
+        // FIELD-LOG CURE L5 (#831): legacy path fenced by the same policy —
+        // LAN_ONLY builds never dial non-LAN candidates (see
+        // getBootstrapCandidateAddresses for the primary path's fence).
         val addresses = (ledgerManager?.getPreferredRelays(MAX_SETTINGS_RELAYS) ?: emptyList())
             .mapNotNull { it.multiaddr.trim().takeIf(String::isNotEmpty) }
             .distinct()
+            .let { candidates ->
+                if (BuildConfig.LAN_ONLY) {
+                    com.scmessenger.android.utils.LanOnlyPolicy.filterLanDialAddresses(candidates)
+                } else {
+                    candidates
+                }
+            }
         if (addresses.isEmpty()) {
             Timber.i("Legacy bootstrap: no proven ledger relay candidates")
         }
@@ -12400,7 +12447,13 @@ open class MeshRepository(
                 if (stats != null) {
                     emit(stats)
                 }
-                kotlinx.coroutines.delay(2000) // Refresh every 2 seconds
+                // FIELD-LOG CURE L9 (#831): was 2 s. This flow's collectors
+                // (Dashboard, Settings) render human-facing counters; a 2 s
+                // FFI poll per collector was the largest single contributor
+                // to the stats/identity log-suppression counts in the field
+                // log. 10 s is beyond sufficient for a human reader and cuts
+                // the rate five-fold.
+                kotlinx.coroutines.delay(10_000) // Refresh every 10 seconds
             }
         }
     }
@@ -12464,6 +12517,39 @@ open class MeshRepository(
             lines.takeLast(limit).joinToString("\n")
         } catch (e: Exception) {
             "Error reading diagnostics: ${e.message}"
+        }
+    }
+
+    /** The complete diagnostics log: every line in the file, plus the line count. */
+    data class DiagnosticsLogContent(val text: String, val lineCount: Int)
+
+    /**
+     * FIELD-LOG CURE L1 (#830): read the COMPLETE diagnostics log — no line
+     * cap. The bundle export uses this; the on-screen viewer keeps the
+     * capped [getDiagnosticsLogs] because it renders into a scrolling Text.
+     * Streamed line by line so a full rotation-size file (2 MB) is never
+     * held as a list of lines.
+     */
+    fun getCompleteDiagnosticsLogs(): DiagnosticsLogContent {
+        return try {
+            val logFile = File(getDiagnosticsLogPath())
+            if (!logFile.exists()) return DiagnosticsLogContent("No diagnostics recorded yet.", 0)
+
+            val sb = StringBuilder()
+            var count = 0
+            logFile.bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    sb.append(line).append('\n')
+                    count++
+                }
+            }
+            if (count == 0) {
+                DiagnosticsLogContent("No diagnostics recorded yet.", 0)
+            } else {
+                DiagnosticsLogContent(sb.toString(), count)
+            }
+        } catch (e: Exception) {
+            DiagnosticsLogContent("Error reading diagnostics: ${e.message}", 0)
         }
     }
 

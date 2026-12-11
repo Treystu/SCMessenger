@@ -51,13 +51,21 @@ class DiagnosticsBundleProofTest {
         harnessRoot.mkdirs()
 
         // The app's real diagnostics log file (MeshRepository.getDiagnosticsLogPath).
+        // FIELD-LOG CURE L1: seeded at 1,200 lines — beyond the pre-cure
+        // 500-line export cap — so the proof bundle demonstrates the
+        // COMPLETE log end to end (first line, last line, full count).
+        val seededLines = mutableListOf(
+            "2026-12-10 08:52:11.204 I/MeshRepository: Swarm listener bound on /ip4/192.168.1.20/tcp/9001",
+            "2026-12-10 08:52:13.517 I/MeshRepository: Peer discovered via mDNS: peer-farm-node-2",
+            "2026-12-10 08:52:14.902 W/MeshRepository: Dial to /ip4/192.168.1.23/tcp/9001 failed (io error) - will retry",
+            "2026-12-10 08:52:15.330 I/MeshRepository: Message delivered: receipt confirmed for msg-proof-1"
+        )
+        for (i in 5..1199) {
+            seededLines.add("2026-12-10 08:53:%02d I/MeshRepository: seeded proof log line %d".format(i % 60, i))
+        }
+        seededLines.add("2026-12-10 09:12:15.330 I/MeshRepository: seeded proof FINAL log line 1200")
         File(harnessRoot, "mesh_diagnostics.log").writeText(
-            listOf(
-                "2026-12-10 08:52:11.204 I/MeshRepository: Swarm listener bound on /ip4/192.168.1.20/tcp/9001",
-                "2026-12-10 08:52:13.517 I/MeshRepository: Peer discovered via mDNS: peer-farm-node-2",
-                "2026-12-10 08:52:14.902 W/MeshRepository: Dial to /ip4/192.168.1.23/tcp/9001 failed (io error) - will retry",
-                "2026-12-10 08:52:15.330 I/MeshRepository: Message delivered: receipt confirmed for msg-proof-1"
-            ).joinToString("\n") + "\n"
+            seededLines.joinToString("\n") + "\n"
         )
 
         // The app's real pending outbox file, in the app's real JSON format
@@ -134,7 +142,7 @@ class DiagnosticsBundleProofTest {
         // code, and parseable as JSON.
         val jsonSegment = bundle
             .substringAfter("== Core Diagnostics JSON ==\n")
-            .substringBefore("\n\n== Recent Diagnostics Logs")
+            .substringBefore("\n\n== Diagnostics Logs (complete:")
             .trim()
         val json = JSONObject(jsonSegment)
         assertEquals("STOPPED", json.getString("service_state"))
@@ -148,6 +156,18 @@ class DiagnosticsBundleProofTest {
         // Real log lines, read from the app's real log file by the real reader.
         assertTrue(bundle.contains("Swarm listener bound on /ip4/192.168.1.20/tcp/9001"))
         assertTrue(bundle.contains("Message delivered: receipt confirmed for msg-proof-1"))
+
+        // FIELD-LOG CURE L1 completeness: the seeded log is 1,200 lines —
+        // beyond the pre-cure 500-line cap. The bundle must state the full
+        // count and contain the FINAL line, proving nothing was truncated.
+        assertTrue(
+            "bundle must state the complete line count",
+            bundle.contains("== Diagnostics Logs (complete: 1200 lines, uncapped) ==")
+        )
+        assertTrue(
+            "bundle must contain the seeded log's final line",
+            bundle.contains("seeded proof FINAL log line 1200")
+        )
 
         // Persist the produced bundle as the filed proof artifact.
         val outDir = File(System.getProperty("user.dir") ?: ".", "build/tmp/export-proof")

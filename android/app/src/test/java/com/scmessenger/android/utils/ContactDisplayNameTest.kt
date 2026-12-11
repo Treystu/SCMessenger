@@ -162,4 +162,38 @@ class ContactDisplayNameTest {
             resolveLocalNickname(incoming = null, existing = "peer-a1b2c3d4")
         )
     }
+
+    // ------------------------------------------------------------------
+    // FIELD-LOG CURE L6 (#831) — displayNameOrUnnamed / syntheticPeerLabel:
+    // a contact with no exchanged name presents as the honest synthetic
+    // placeholder, never as the raw identity hash (the field build rendered
+    // the conversation title as the truncated hash "6b7417547a22...").
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `syntheticPeerLabel is peer- plus first 8 of the id lowercased`() {
+        assertEquals(
+            "peer-6b741754",
+            syntheticPeerLabel("6b7417547a224e7fa2b85c6b79810100fb8677cfc3cf6350b7c5b5187b9f0c5a")
+        )
+        assertEquals("peer-abcd1234", syntheticPeerLabel("ABCD1234ef"))
+        assertEquals("peer-unknown", syntheticPeerLabel(""))
+        assertEquals("peer-unknown", syntheticPeerLabel("   "))
+    }
+
+    @Test
+    fun `displayNameOrUnnamed uses the exchanged name when one exists`() {
+        val c = contact(localNickname = "Xander", nickname = null)
+        assertEquals("Xander", c.displayNameOrUnnamed(c.peerId))
+    }
+
+    @Test
+    fun `displayNameOrUnnamed falls back to the synthetic placeholder never the raw hash`() {
+        val hash = "6b7417547a224e7fa2b85c6b79810100fb8677cfc3cf6350b7c5b5187b9f0c5a"
+        val c = contact(localNickname = null, nickname = null, peerId = hash)
+        val shown = c.displayNameOrUnnamed(hash)
+        assertEquals("peer-6b741754", shown)
+        assertFalse("raw hash must never be the display name", shown == hash)
+        assertFalse("truncated hash must never be the display name", shown.contains("..."))
+    }
 }

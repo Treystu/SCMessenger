@@ -18,8 +18,7 @@ import java.lang.reflect.Field
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Unit tests for [BleScanner.clearPeerCache] and the new [BleScanner.onTransportPause]
- * wiring added in P1_ANDROID_022.
+ * Unit tests for [BleScanner.clearPeerCache] (P1_ANDROID_022).
  *
  * The scanner's peer cache is a private ConcurrentHashMap. We use reflection to seed
  * it (the field is package-private in Kotlin's compiled bytecode; Java reflection
@@ -97,23 +96,6 @@ class BleScannerTest {
         scanner.clearPeerCache()
 
         assertEquals(0, scanner.getDiscoveryStats().peerCacheSize)
-    }
-
-    @Test
-    fun onTransportPause_clearsCache() = runBlocking {
-        val scanner = newScanner()
-        val field: Field = BleScanner::class.java.getDeclaredField("recentlySeenPeers")
-        field.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val cache = field.get(scanner) as ConcurrentHashMap<String, Long>
-        cache["peer-x"] = System.currentTimeMillis()
-        assertEquals(1, cache.size)
-
-        // onTransportPause calls stopScanning (no-op when not scanning) then clearPeerCache.
-        // It must not throw even when no scan is in progress, and must clear the cache.
-        scanner.onTransportPause()
-
-        assertEquals(0, cache.size)
     }
 
     @Test

@@ -289,6 +289,15 @@
     <string name="join_mesh_share_invite">Share invite</string>
     <string name="join_mesh_invite_copied">Invite copied</string>
     <string name="join_mesh_back">Back</string>
+    <string name="apk_install_title">Install shared SCMessenger</string>
+    <string name="apk_install_version">Version %1$s (%2$d)</string>
+    <string name="apk_install_working">Downloading and verifying the shared app…</string>
+    <string name="apk_install_verified">Verified: the downloaded app matches the SHA-256 hash in the shared code.</string>
+    <string name="apk_install_action">Install</string>
+    <string name="apk_install_blocked_hash_mismatch">Install blocked: the downloaded app does NOT match the SHA-256 hash in the shared code. It may be corrupted or replaced — do not install it.</string>
+    <string name="apk_install_blocked_no_hash">Install blocked: the shared code carries no SHA-256 hash, so the downloaded app cannot be verified.</string>
+    <string name="apk_install_blocked_unreadable">Install blocked: the downloaded app could not be read for verification.</string>
+    <string name="apk_install_download_failed">Download failed. Check that both devices are on the same Wi-Fi network and the sharing device is still sharing, then scan again.</string>
 
     <!-- Network Diagnostics Dialog -->
     <string name="network_diagnostics_title">Network Diagnostics</string>

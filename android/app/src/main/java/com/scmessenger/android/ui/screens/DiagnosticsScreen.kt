@@ -71,7 +71,6 @@ fun DiagnosticsScreen(
     // HONEST-EXPORT CURE (#830): the share button exports a REAL bundle.
     // In Paranoid Mode the export first asks for the one-time confirmation;
     // a blocked export is surfaced in the error card, never shared as a file.
-    val settingsState by viewModel.settings.collectAsState()
     var showParanoidExportConfirm by remember { mutableStateOf(false) }
 
     fun launchDiagnosticsShare(exportOnceConfirmed: Boolean) {
@@ -84,9 +83,13 @@ fun DiagnosticsScreen(
                     // resolution run on IO inside the controller; failures
                     // come back as a result value instead of an uncaught
                     // IllegalArgumentException on the main thread.
+                    // FIELD-LOG CURE L1: the raw diagnostics log file rides
+                    // alongside the bundle so the complete log reaches the
+                    // recipient byte-for-byte.
                     when (val result = DiagnosticsShareController.shareDiagnosticsBundle(
                         context,
-                        bundleResult.bundleText
+                        bundleResult.bundleText,
+                        java.io.File(bundleResult.logFilePath)
                     )) {
                         is DiagnosticsShareController.DiagnosticsShareResult.Started ->
                             shareError = null
@@ -165,7 +168,7 @@ fun DiagnosticsScreen(
                 Text(
                     "Paranoid Mode blocks diagnostic exports. \"Export once\" generates a real " +
                         "diagnostics bundle (core diagnostics JSON, pending outbox count and " +
-                        "recent diagnostics logs) and opens the share sheet. Nothing is sent " +
+                        "the complete diagnostics log) and opens the share sheet. Nothing is sent " +
                         "anywhere unless you choose a destination in the share sheet."
                 )
             },
@@ -208,10 +211,18 @@ fun DiagnosticsScreen(
                         // HONEST-EXPORT CURE (#830): Paranoid Mode asks for
                         // the one-time export confirmation first; every other
                         // mode exports the real bundle immediately.
-                        if (settingsState?.discoveryMode == uniffi.api.DiscoveryMode.PARANOID) {
-                            showParanoidExportConfirm = true
-                        } else {
-                            launchDiagnosticsShare(exportOnceConfirmed = false)
+                        // FIELD-LOG CURE L1/item 2: the gate decision reads
+                        // the PERSISTED mode through the ViewModel — the same
+                        // authority the bundle builder uses — never the
+                        // in-memory settings state, so in NORMAL (the mode
+                        // the owners run) the export succeeds first try with
+                        // no dialog in the path at all.
+                        scope.launch {
+                            if (viewModel.isParanoidExportGateActive()) {
+                                showParanoidExportConfirm = true
+                            } else {
+                                launchDiagnosticsShare(exportOnceConfirmed = false)
+                            }
                         }
                     }) {
                         Icon(Icons.Default.Share, contentDescription = stringResource(R.string.diagnostics_action_share))

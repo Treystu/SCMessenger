@@ -26,6 +26,7 @@ import androidx.compose.ui.res.stringResource
 import com.scmessenger.android.R
 import com.scmessenger.android.ui.viewmodels.ConversationsViewModel
 import com.scmessenger.android.utils.displayName
+import com.scmessenger.android.utils.displayNameOrUnnamed
 import com.scmessenger.android.utils.toEpochMillis
 import java.text.SimpleDateFormat
 import java.util.*
@@ -178,8 +179,10 @@ fun ConversationsScreen(
                         // recomposition, corrupting SlotTable on dispose.
                         key(peerId) {
                             val contact = remember(peerId) { viewModel.getContactForPeer(peerId) }
-                            val idFallback = peerId.take(8) + "..."
-                            val displayName = contact?.displayName(idFallback) ?: idFallback
+                            // FIELD-LOG CURE L6 (#831): unnamed peers get the
+                            // honest peer-<first 8> placeholder, not the raw hash.
+                            val displayName = contact?.displayNameOrUnnamed(peerId)
+                                ?: com.scmessenger.android.utils.syntheticPeerLabel(peerId)
                             val deliveryState = remember(messages.firstOrNull()?.id) {
                                 messages.firstOrNull()?.let { viewModel.resolveDeliveryState(it) }
                                     ?: DeliveryStatePresentation(
@@ -239,8 +242,9 @@ fun ConversationsScreen(
             text = {
                 val (peerId, _) = conversationToDelete ?: return@AlertDialog
                 val contact = viewModel.getContactForPeer(peerId)
-                val idFallback = "${peerId.take(8)}..."
-                val displayName = contact?.displayName(idFallback) ?: idFallback
+                // FIELD-LOG CURE L6 (#831): placeholder, not the raw hash.
+                val displayName = contact?.displayNameOrUnnamed(peerId)
+                    ?: com.scmessenger.android.utils.syntheticPeerLabel(peerId)
                 Text(stringResource(R.string.conversations_dialog_delete_description, displayName))
             },
             confirmButton = {

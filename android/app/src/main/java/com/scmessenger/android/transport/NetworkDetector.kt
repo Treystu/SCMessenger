@@ -99,6 +99,9 @@ class NetworkDetector @Inject constructor(
     @Volatile var onDiscoveryEvent: ((DiscoveryEventKind) -> Unit)? = null
     private val eventFilter = NetworkEventFilter()
 
+    /** FIELD-LOG CURE L8: redetection relevance gate (see RedetectionGate). */
+    private val redetectionGate = RedetectionGate()
+
     private fun signatureOf(capabilities: NetworkCapabilities?): NetworkSignature? =
         capabilities?.let {
             NetworkSignature(
@@ -198,7 +201,9 @@ class NetworkDetector @Inject constructor(
                     null
                 }
                 emitDiscoveryEvents(eventFilter.onAvailable(network.hashCode(), signatureOf(caps)))
-                scheduleNetworkRedetection()
+                if (redetectionGate.onAvailable(network.hashCode(), signatureOf(caps))) {
+                    scheduleNetworkRedetection()
+                }
             }
 
             override fun onLost(network: Network) {
@@ -206,7 +211,9 @@ class NetworkDetector @Inject constructor(
                 networkCapabilities.remove(network)
                 Timber.d("Network lost: %s", network)
                 emitDiscoveryEvents(eventFilter.onLost(network.hashCode()))
-                scheduleNetworkRedetection()
+                if (redetectionGate.onLost(network.hashCode())) {
+                    scheduleNetworkRedetection()
+                }
             }
 
             override fun onCapabilitiesChanged(
@@ -218,7 +225,13 @@ class NetworkDetector @Inject constructor(
                 signatureOf(capabilities)?.let {
                     emitDiscoveryEvents(eventFilter.onCapabilitiesChanged(network.hashCode(), it))
                 }
-                scheduleNetworkRedetection()
+                // FIELD-LOG CURE L8: only a signature-changing capabilities
+                // update may schedule a redetection. Signal-strength-class
+                // updates arrive many times per minute on a stable network
+                // and previously each one re-ran the whole redetect chain.
+                if (redetectionGate.onCapabilitiesChanged(network.hashCode(), signatureOf(capabilities))) {
+                    scheduleNetworkRedetection()
+                }
             }
         }
 
@@ -250,6 +263,7 @@ class NetworkDetector @Inject constructor(
         // discovery or pin the repository through the lambda.
         onDiscoveryEvent = null
         eventFilter.clear()
+        redetectionGate.reset()
         synchronized(debounceLock) {
             debounceJob?.cancel()
             debounceJob = null
@@ -260,9 +274,11 @@ class NetworkDetector @Inject constructor(
 
     /**
      * Schedule network redetection with debounce to prevent rapid flapping.
-     * All network change callbacks (onAvailable, onLost, onCapabilitiesChanged)
-     * go through this method to ensure only the final settled network type
-     * after the stability period gets propagated.
+     * Callbacks reach this method only through the L8 relevance gate
+     * ([RedetectionGate]): appearance/disappearance always, capabilities
+     * changes only when the network's signature actually changed. The
+     * debounce then ensures only the final settled network type after the
+     * stability period gets propagated.
      */
     private fun scheduleNetworkRedetection() {
         Timber.d("Network change detected, scheduling redetection with %dms debounce", networkStabilityMs)
@@ -628,6 +644,56 @@ internal fun shouldLogNetworkTypeTransition(
     previous: NetworkType,
     current: NetworkType
 ): Boolean = previous != current
+
+/**
+ * FIELD-LOG CURE L8 (#831): relevance gate for network REDETECTION.
+ *
+ * The discovery side already knew this principle (NetworkEventFilter: an
+ * onCapabilitiesChanged that leaves the [NetworkSignature] unchanged "must
+ * not reset discovery"), but the redetection path ignored it: EVERY
+ * callback — including pure signal-strength capability updates, which
+ * Android delivers many times per minute on a stable network — scheduled a
+ * full redetection, logged "Network change detected, scheduling
+ * redetection...", and re-ran the classification/bootstrap chain. The field
+ * log showed that churn continuously on a stable farm LAN.
+ *
+ * This gate gives redetection the same relevance filter: a network
+ * appearing or disappearing is always relevant; a capabilities change is
+ * relevant only when the network's signature (wifi / cellular / validated —
+ * everything the classification reads) actually changed. Pure logic, no
+ * framework types, so the mapping is unit-testable.
+ */
+internal class RedetectionGate {
+    private val lastSignatureByNetwork = java.util.concurrent.ConcurrentHashMap<Int, NetworkSignature>()
+
+    /** A network appeared: always relevant; record its signature. */
+    fun onAvailable(networkKey: Int, signature: NetworkSignature?): Boolean {
+        if (signature != null) lastSignatureByNetwork[networkKey] = signature
+        return true
+    }
+
+    /** A network disappeared: always relevant; forget its signature. */
+    fun onLost(networkKey: Int): Boolean {
+        lastSignatureByNetwork.remove(networkKey)
+        return true
+    }
+
+    /**
+     * A capabilities update: relevant only when the signature changed for
+     * this network. A null signature carries no classification evidence and
+     * is never relevant on its own.
+     */
+    fun onCapabilitiesChanged(networkKey: Int, signature: NetworkSignature?): Boolean {
+        if (signature == null) return false
+        val previous = lastSignatureByNetwork.put(networkKey, signature)
+        return previous != signature
+    }
+
+    /** Forget everything (monitoring stopped; the next start re-learns). */
+    fun reset() {
+        lastSignatureByNetwork.clear()
+    }
+}
 
 /**
  * Maps a [NetworkType] to the (hasWifi, hasCellular) pair the core understands.

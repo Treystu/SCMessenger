@@ -69,33 +69,4 @@ class GhostIdentityGateTest {
         )
     }
 
-    @Test
-    fun discovered_live_always_renders() {
-        assertTrue(
-            GhostIdentityGate.shouldRenderAsNode(
-                peerId = ghostPk,
-                publicKey = null,
-                multiaddr = "/ip4/$ownIp/tcp/9001",
-                successCount = 0u,
-                failureCount = 3u,
-                isCurrentlyDiscovered = true,
-                ownLanAddrs = setOf(ownIp),
-            )
-        )
-    }
-
-    @Test
-    fun undiscovered_ghost_does_not_render() {
-        assertFalse(
-            GhostIdentityGate.shouldRenderAsNode(
-                peerId = ghostPk,
-                publicKey = null,
-                multiaddr = "/ip4/$ownIp/tcp/9001",
-                successCount = 0u,
-                failureCount = 3u,
-                isCurrentlyDiscovered = false,
-                ownLanAddrs = setOf(ownIp),
-            )
-        )
-    }
 }

@@ -43,6 +43,9 @@ object DiagnosticsShareController {
     /** File name used for the bundle in both fallback locations. */
     internal const val BUNDLE_FILE_NAME = "scmessenger_diagnostics_bundle.txt"
 
+    /** File name used for the raw diagnostics log attachment (FIELD-LOG CURE L1). */
+    internal const val LOG_FILE_NAME = "mesh_diagnostics.log"
+
     /** Authority configured for the FileProvider in AndroidManifest.xml. */
     internal const val FILE_PROVIDER_AUTHORITY_SUFFIX = ".fileprovider"
 
@@ -58,12 +61,22 @@ object DiagnosticsShareController {
      * Write [bundleText] to the diagnostics bundle file and launch the system
      * share sheet for it.
      *
+     * FIELD-LOG CURE L1 (#830): when [logFile] (the raw mesh_diagnostics.log)
+     * exists, it is copied into the shared root and attached ALONGSIDE the
+     * bundle (ACTION_SEND_MULTIPLE), so the recipient gets the complete log
+     * byte-for-byte in addition to the copy embedded in the bundle text. If
+     * the log file exists but cannot be attached, the share FAILS VISIBLY
+     * rather than presenting an incomplete export as complete. A missing
+     * log file (no diagnostics recorded yet) shares the bundle alone — the
+     * bundle text itself says so.
+     *
      * Never throws. File I/O runs on Dispatchers.IO; only the short
      * startActivity call runs on the caller (main) thread.
      */
     suspend fun shareDiagnosticsBundle(
         context: Context,
-        bundleText: String
+        bundleText: String,
+        logFile: File? = null
     ): DiagnosticsShareResult {
         val appContext = context.applicationContext
         return try {
@@ -73,6 +86,16 @@ object DiagnosticsShareController {
                 reason = "Could not resolve a FileProvider root for the diagnostics bundle"
             )
 
+            val logTarget = if (logFile != null && logFile.exists()) {
+                withContext(Dispatchers.IO) {
+                    resolveLogShareTarget(appContext, shareTarget, logFile)
+                } ?: return DiagnosticsShareResult.Failed(
+                    reason = "Could not attach the complete diagnostics log to the export"
+                )
+            } else {
+                null
+            }
+
             // FIELD-CURE E5: the previous version called startActivity on the
             // APPLICATION context without FLAG_ACTIVITY_NEW_TASK. Android
             // throws AndroidRuntimeException for that, the catch below turned
@@ -81,15 +104,33 @@ object DiagnosticsShareController {
             // the caller's context, NEW_TASK on the chooser (legal from any
             // context), and a ClipData entry so the read grant propagates to
             // the app the user picks in the chooser.
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_STREAM, shareTarget.uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                clipData = android.content.ClipData.newRawUri(
-                    "SCMessenger Diagnostics Bundle",
-                    shareTarget.uri
-                )
-                putExtra(Intent.EXTRA_SUBJECT, "SCMessenger Diagnostics Bundle")
+            val intent = if (logTarget != null) {
+                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = "text/plain"
+                    putParcelableArrayListExtra(
+                        Intent.EXTRA_STREAM,
+                        arrayListOf(shareTarget.uri, logTarget.uri)
+                    )
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    clipData = android.content.ClipData.newRawUri(
+                        "SCMessenger Diagnostics Bundle",
+                        shareTarget.uri
+                    ).apply {
+                        addItem(android.content.ClipData.Item(logTarget.uri))
+                    }
+                    putExtra(Intent.EXTRA_SUBJECT, "SCMessenger Diagnostics Bundle")
+                }
+            } else {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_STREAM, shareTarget.uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    clipData = android.content.ClipData.newRawUri(
+                        "SCMessenger Diagnostics Bundle",
+                        shareTarget.uri
+                    )
+                    putExtra(Intent.EXTRA_SUBJECT, "SCMessenger Diagnostics Bundle")
+                }
             }
             val chooser = Intent.createChooser(intent, "Share Diagnostics Bundle").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -103,6 +144,29 @@ object DiagnosticsShareController {
             DiagnosticsShareResult.Failed(
                 reason = e.message ?: e.javaClass.simpleName
             )
+        }
+    }
+
+    /**
+     * Copy the raw diagnostics log into the same shared root that served the
+     * bundle and resolve its content URI. Returns null when the copy or the
+     * URI resolution fails (the caller then fails the share visibly).
+     */
+    internal fun resolveLogShareTarget(
+        context: Context,
+        bundleTarget: ShareTarget,
+        logFile: File
+    ): ShareTarget? {
+        val authority = context.packageName + FILE_PROVIDER_AUTHORITY_SUFFIX
+        val dest = File(bundleTarget.file.parentFile, LOG_FILE_NAME)
+        return try {
+            dest.parentFile?.mkdirs()
+            logFile.copyTo(dest, overwrite = true)
+            val uri = FileProvider.getUriForFile(context, authority, dest)
+            ShareTarget(file = dest, rootName = bundleTarget.rootName, uri = uri)
+        } catch (e: Exception) {
+            Timber.w(e, "Could not prepare diagnostics log attachment at %s", dest)
+            null
         }
     }
 

@@ -30,6 +30,10 @@ import com.scmessenger.android.data.InviteFailure
 import com.scmessenger.android.data.InviteRedeemResult
 import com.scmessenger.android.data.MeshRepository
 import com.scmessenger.android.ui.components.QrCodeImage
+import com.scmessenger.android.utils.ApkInstallFlow
+import com.scmessenger.android.utils.ApkVerificationResult
+import com.scmessenger.android.utils.InstallPayload
+import com.scmessenger.android.utils.parseInstallPayloadUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,6 +58,7 @@ fun JoinMeshScreen(
     onCancel: () -> Unit,
     initialInvite: String? = null
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var joinState by remember { mutableStateOf(JoinState.SCANNING) }
     var failure by remember { mutableStateOf<InviteFailure?>(null) }
@@ -61,7 +66,52 @@ fun JoinMeshScreen(
     var importedCount by remember { mutableStateOf(0) }
     var myInvite by remember { mutableStateOf<String?>(null) }
 
+    // C-03 (owner ruling 2026-12-10: IMPLEMENT): APK install-payload
+    // receive state. A scanned/pasted/shared string that parses as an
+    // install payload is routed here, NOT to the invite path: the APK is
+    // downloaded and hash-verified (ApkInstallFlow) before install is
+    // offered; a mismatch blocks the offer with a visible failure state.
+    var installPayload by remember { mutableStateOf<InstallPayload?>(null) }
+    var apkInstallPhase by remember { mutableStateOf<ApkInstallPhase>(ApkInstallPhase.Working) }
+    var verifiedApkFile by remember { mutableStateOf<java.io.File?>(null) }
+
+    fun startApkInstall(payload: InstallPayload) {
+        installPayload = payload
+        verifiedApkFile = null
+        apkInstallPhase = ApkInstallPhase.Working
+        joinState = JoinState.INSTALL
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                ApkInstallFlow.fetchAndVerify(
+                    payload,
+                    java.io.File(context.cacheDir, "shared")
+                )
+            }
+            apkInstallPhase = when {
+                outcome.downloadError != null ->
+                    ApkInstallPhase.DownloadFailed(outcome.downloadError)
+                outcome.result == ApkVerificationResult.Verified -> {
+                    verifiedApkFile = outcome.file
+                    ApkInstallPhase.Verified
+                }
+                outcome.result == ApkVerificationResult.HashMismatch ->
+                    ApkInstallPhase.Blocked(R.string.apk_install_blocked_hash_mismatch)
+                outcome.result == ApkVerificationResult.NoHashPinned ->
+                    ApkInstallPhase.Blocked(R.string.apk_install_blocked_no_hash)
+                else ->
+                    ApkInstallPhase.Blocked(R.string.apk_install_blocked_unreadable)
+            }
+        }
+    }
+
     fun redeem(raw: String?) {
+        // C-03: install payloads route to the verified-install flow first;
+        // everything else keeps the invite path.
+        val payload = raw?.let { parseInstallPayloadUri(it) }
+        if (payload != null) {
+            startApkInstall(payload)
+            return
+        }
         joinState = JoinState.PARSING
         scope.launch {
             val result = withContext(Dispatchers.IO) { repository.redeemInvite(raw) }
@@ -125,6 +175,34 @@ fun JoinMeshScreen(
 
             JoinState.SUCCESS -> {
                 SuccessView(importedCount = importedCount, onComplete = onJoinSuccess)
+            }
+
+            JoinState.INSTALL -> {
+                ApkInstallView(
+                    payload = installPayload,
+                    phase = apkInstallPhase,
+                    onInstall = {
+                        val file = verifiedApkFile
+                        if (file != null) {
+                            val uri = androidx.core.content.FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                file
+                            )
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(uri, "application/vnd.android.package-archive")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(intent)
+                        }
+                    },
+                    onBack = {
+                        installPayload = null
+                        verifiedApkFile = null
+                        joinState = JoinState.SCANNING
+                    }
+                )
             }
 
             JoinState.ERROR -> {
@@ -465,5 +543,125 @@ private enum class JoinState {
     PARSING,
     MY_INVITE,
     SUCCESS,
-    ERROR
+    ERROR,
+    INSTALL
+}
+
+/** C-03: phases of the verified APK install flow. */
+private sealed interface ApkInstallPhase {
+    data object Working : ApkInstallPhase
+    data object Verified : ApkInstallPhase
+    data class Blocked(@StringRes val messageRes: Int) : ApkInstallPhase
+    data class DownloadFailed(val detail: String?) : ApkInstallPhase
+}
+
+/**
+ * C-03: the APK install card. Install is offered ONLY in the Verified
+ * phase — the downloaded APK's SHA-256 matched the hash pinned in the
+ * scanned payload (checked by ApkInstallFlow with both verification
+ * functions). Blocked and download-failed phases show a visible failure
+ * state and no install action.
+ */
+@Composable
+private fun ApkInstallView(
+    payload: InstallPayload?,
+    phase: ApkInstallPhase,
+    onInstall: () -> Unit,
+    onBack: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = stringResource(R.string.apk_install_title),
+            style = MaterialTheme.typography.headlineSmall,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        if (payload != null) {
+            Text(
+                text = stringResource(
+                    R.string.apk_install_version,
+                    payload.versionName,
+                    payload.versionCode
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+
+        when (phase) {
+            ApkInstallPhase.Working -> {
+                CircularProgressIndicator()
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = stringResource(R.string.apk_install_working),
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center
+                )
+            }
+            ApkInstallPhase.Verified -> {
+                Icon(
+                    imageVector = Icons.Default.CheckCircle,
+                    contentDescription = null,
+                    modifier = Modifier.size(64.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = stringResource(R.string.apk_install_verified),
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 32.dp)
+                )
+                Spacer(modifier = Modifier.height(24.dp))
+                Button(onClick = onInstall) {
+                    Text(stringResource(R.string.apk_install_action))
+                }
+            }
+            is ApkInstallPhase.Blocked -> {
+                Icon(
+                    imageVector = Icons.Default.Error,
+                    contentDescription = null,
+                    modifier = Modifier.size(64.dp),
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = stringResource(phase.messageRes),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 32.dp)
+                )
+            }
+            is ApkInstallPhase.DownloadFailed -> {
+                Icon(
+                    imageVector = Icons.Default.Error,
+                    contentDescription = null,
+                    modifier = Modifier.size(64.dp),
+                    tint = MaterialTheme.colorScheme.error
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = stringResource(R.string.apk_install_download_failed),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 32.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+
+        OutlinedButton(onClick = onBack) {
+            Text(stringResource(R.string.cancel))
+        }
+    }
 }

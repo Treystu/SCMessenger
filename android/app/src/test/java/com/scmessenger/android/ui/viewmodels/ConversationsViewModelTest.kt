@@ -13,7 +13,6 @@ import org.junit.Test
 import org.junit.Assert.*
 import uniffi.api.MessageRecord
 import uniffi.api.MessageDirection
-import uniffi.api.HistoryStats
 import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -36,9 +35,6 @@ class ConversationsViewModelTest {
 
         // Mock getRecentMessages to return a list (empty initially, then populated)
         every { mockMeshRepository.getRecentMessages(any(), any()) } returns emptyList()
-
-        // Mock getHistoryStats to perform cleanly
-        every { mockMeshRepository.getHistoryStats() } returns HistoryStats(0u, 0u, 0u, 0u)
 
         viewModel = ConversationsViewModel(mockMeshRepository)
     }

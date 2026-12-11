@@ -427,12 +427,6 @@ class MainViewModel @Inject constructor(
         return peerId
     }
 
-    fun consumeRequestsInboxNav(): String? {
-        val peerId = _pendingRequestsInbox.value
-        _pendingRequestsInbox.value = null
-        return peerId
-    }
-
     fun retryStartMeshService() {
         viewModelScope.launch(Dispatchers.IO) {
             try {

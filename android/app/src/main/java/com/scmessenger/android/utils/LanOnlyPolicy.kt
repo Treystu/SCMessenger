@@ -62,6 +62,28 @@ object LanOnlyPolicy {
     fun filterLanDialAddresses(addresses: List<String>): List<String> =
         addresses.filter { isLanDialAddress(it) }
 
+    /**
+     * FIELD-LOG CURE L5 (#831, register item L5): the farm profile, fixed by
+     * the owner's word — LAN only + BLE. Internet transport, cellular
+     * transport, WiFi Direct and WiFi Aware are OUT of profile for the
+     * lanonly flavor: they do not start, are not advertised, and their
+     * settings are off. This is a profile exclusion applied at the settings
+     * layer (not a deletion of upstream code): the effective settings a
+     * LAN_ONLY build loads, presents, and acts on always carry these three
+     * flags off, whatever a persisted file from a pre-profile build says.
+     * BLE and the LAN transports are untouched.
+     */
+    fun farmProfileSettings(settings: uniffi.api.MeshSettings): uniffi.api.MeshSettings {
+        if (!settings.internetEnabled && !settings.wifiAwareEnabled && !settings.wifiDirectEnabled) {
+            return settings
+        }
+        return settings.copy(
+            internetEnabled = false,
+            wifiAwareEnabled = false,
+            wifiDirectEnabled = false
+        )
+    }
+
     fun isPrivateOrLocalIpv4(ip: String): Boolean {
         val parts = ip.split(".")
         if (parts.size != 4) return false

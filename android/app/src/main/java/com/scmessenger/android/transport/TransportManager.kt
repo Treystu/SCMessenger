@@ -91,7 +91,17 @@ class TransportManager @JvmOverloads constructor(
         wifiAwareEnabled: Boolean = true,
         wifiDirectEnabled: Boolean = true
     ) {
-        Timber.i("Initializing TransportManager (BLE=$bleEnabled, Aware=$wifiAwareEnabled, Direct=$wifiDirectEnabled)")
+        // FIELD-LOG CURE L5 (#831): the LAN_ONLY farm profile excludes WiFi
+        // Aware and WiFi Direct entirely — they are never constructed here,
+        // so startAll/enableTransport can never start them, whatever a
+        // settings value says. LAN (mDNS/SubnetProbe/SwarmBridge TCP) and
+        // BLE are the whole profile.
+        val awareEnabled = wifiAwareEnabled && !com.scmessenger.android.BuildConfig.LAN_ONLY
+        val directEnabled = wifiDirectEnabled && !com.scmessenger.android.BuildConfig.LAN_ONLY
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY && (wifiAwareEnabled || wifiDirectEnabled)) {
+            Timber.i("LAN_ONLY farm profile: WiFi Aware/Direct excluded from TransportManager initialization")
+        }
+        Timber.i("Initializing TransportManager (BLE=$bleEnabled, Aware=$awareEnabled, Direct=$directEnabled)")
 
         // BLE instances are created and lifecycle-managed by MeshRepository. This manager only
         // receives those instances through setBleComponents() for cross-transport dispatch.
@@ -103,12 +113,12 @@ class TransportManager @JvmOverloads constructor(
         }
 
         // Initialize WiFi Aware
-        if (wifiAwareEnabled) {
+        if (awareEnabled) {
             initializeWifiAware()
         }
 
         // Initialize WiFi Direct
-        if (wifiDirectEnabled) {
+        if (directEnabled) {
             initializeWifiDirect()
         }
     }
@@ -335,30 +345,6 @@ class TransportManager @JvmOverloads constructor(
     }
 
     /**
-     * Attempt to escalate a peer connection to a higher-throughput transport.
-     * Called when a peer is discovered on BLE.
-     */
-    fun attemptEscalation(peerId: String) {
-        scope.launch {
-            Timber.d("Attempting transport escalation for $peerId")
-
-            // Try WiFi Aware first
-            if (wifiAware?.isAvailable() == true) {
-                Timber.d("Escalating $peerId to WiFi Aware")
-                // WiFi Aware discovery is automatic, just mark as preferred
-                activeTransports[TransportType.WIFI_AWARE] = true
-            }
-
-            // Try WiFi Direct as fallback
-            if (activeTransports[TransportType.WIFI_DIRECT] != true) {
-                Timber.d("Escalating $peerId to WiFi Direct")
-                // WiFi Direct will auto-connect when service is discovered
-                activeTransports[TransportType.WIFI_DIRECT] = true
-            }
-        }
-    }
-
-    /**
      * Get list of currently active transports.
      */
     fun getActiveTransports(): List<TransportType> {
@@ -467,6 +453,14 @@ class TransportManager @JvmOverloads constructor(
      * Enable a specific transport at runtime.
      */
     fun enableTransport(transport: TransportType) {
+        // FIELD-LOG CURE L5 (#831): out-of-profile transports cannot be
+        // resurrected through the settings path in a LAN_ONLY build.
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY &&
+            (transport == TransportType.WIFI_AWARE || transport == TransportType.WIFI_DIRECT)
+        ) {
+            Timber.i("LAN_ONLY farm profile: enableTransport($transport) refused (out of profile)")
+            return
+        }
         when (transport) {
             TransportType.BLE -> {
                 bleL2capManager?.startListening()

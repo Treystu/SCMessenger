@@ -227,6 +227,38 @@ const MAX_PERSISTED_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
 /// Failure threshold aligned with `core/src/transport/dial_policy.rs` dead-mark.
 const LEDGER_DEAD_FAILURE_THRESHOLD: u32 = 3;
 
+/// FIELD-LOG CURE L2 (#830 register): staleness window for the decay in
+/// [`LedgerManager::dialable_addresses`] / [`LedgerManager::get_preferred_relays`].
+///
+/// A proven entry whose failure count is at/over the dead threshold AND whose
+/// last success (`last_seen` — `record_connection` is the only writer that
+/// refreshes it on the success path) is older than this window is
+/// "stale-dead": it stops being offered as a dial/bootstrap candidate
+/// whenever at least one non-stale candidate exists. The field evidence:
+/// one dead LAN address (192.168.0.130:9001) accumulated failure counts of
+/// 79→82 across restarts and was still re-probed by every bootstrap pass and
+/// every startup sweep, indefinitely, because D3c demote-not-exclude (see
+/// `dialable_addresses`) has no time dimension. Six hours is far beyond the
+/// D3c radio-flap episode (minutes) that motivated demote-not-exclude, and
+/// the last-resort retention in the accessors means decay can never empty
+/// the candidate set — the D3c deadlock stays impossible.
+const LEDGER_STALE_DECAY_MS: u64 = 6 * 60 * 60 * 1000;
+
+/// True when `entry` is stale-dead at time `now` (millis): at/over the dead
+/// failure threshold with no successful connection inside the decay window.
+/// Bootstrap entries are exempt — they are operator fiat, and excluding the
+/// configured seeds is exactly the cold-start deadlock class D3c cured.
+fn is_stale_dead(entry: &LedgerEntry, now: u64) -> bool {
+    if entry.is_bootstrap {
+        return false;
+    }
+    if entry.failure_count < LEDGER_DEAD_FAILURE_THRESHOLD {
+        return false;
+    }
+    let last_success = entry.last_seen.unwrap_or(0);
+    now.saturating_sub(last_success) > LEDGER_STALE_DECAY_MS
+}
+
 /// Monotonic nonce for unique temporary ledger files in `save_with_entries`.
 static SAVE_TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1458,6 +1490,22 @@ impl LedgerManager {
             .filter(|e| e.success_count > 0 || e.is_bootstrap)
             .cloned()
             .collect();
+        // FIELD-LOG CURE L2 (#830 register): staleness decay. D3c's
+        // demote-not-exclude has no time dimension, so a proven entry that
+        // died permanently was re-probed forever (field log: one dead LAN
+        // address at failure count 79->82 across restarts, dialed by every
+        // bootstrap pass and every startup sweep). A stale-dead entry (see
+        // is_stale_dead) is now excluded -- but ONLY when at least one
+        // non-stale candidate remains: if every candidate is stale-dead,
+        // all are retained as last resorts, so decay can never reproduce
+        // the D3c zero-candidate deadlock. Re-admission is automatic: any
+        // successful connection (e.g. the peer re-announcing via discovery,
+        // whose dials do not come from this candidate set) calls
+        // record_connection, resetting failure_count and last_seen.
+        let now = current_timestamp();
+        if out.iter().any(|e| !is_stale_dead(e, now)) {
+            out.retain(|e| !is_stale_dead(e, now));
+        }
         out.sort_by(|a, b| {
             // Dead-counter demotion first: healthy-but-stale outranks flapping.
             a.failure_count
@@ -1570,6 +1618,16 @@ impl LedgerManager {
             .filter(|e| e.success_count > 0)
             .cloned() // Clone now so we can sort
             .collect();
+        // FIELD-LOG CURE L2 (#830 register): same staleness decay as
+        // dialable_addresses — stale-dead entries are excluded only when a
+        // non-stale candidate remains (last-resort retention; see there).
+        // This is the accessor the Android bootstrap paths consume, so the
+        // decay here is what stops the startup sweep / bootstrap re-probes
+        // of a permanently dead address.
+        let now = current_timestamp();
+        if preferred.iter().any(|e| !is_stale_dead(e, now)) {
+            preferred.retain(|e| !is_stale_dead(e, now));
+        }
         // Sort by failure_count ascending (demote flapping), then last_seen
         // descending (freshness — primary stability signal: a 24/7 AWS relay
         // has a recent last_seen; a phone slept since yesterday).
@@ -3681,6 +3739,141 @@ rx_history",
         );
     }
 
+    /// FIELD-LOG CURE L2 (#830 register): backdate an entry's last success
+    /// beyond the decay window and push it into the dead failure tier, the
+    /// exact shape of the field-log entry (a once-proven LAN address,
+    /// failure count in the dozens, last success long past).
+    fn make_stale_dead(mgr: &LedgerManager, addr: &str) {
+        let mut entries = mgr.entries.lock();
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.multiaddr == addr)
+            .expect("entry must exist");
+        entry.failure_count = 82;
+        entry.last_seen = Some(
+            current_timestamp().saturating_sub(LEDGER_STALE_DECAY_MS + 60_000),
+        );
+    }
+
+    #[test]
+    fn stale_dead_entry_excluded_when_live_candidate_exists() {
+        let (_dir, mgr) = manager();
+        let live_addr = "/ip4/192.168.0.141/tcp/9001";
+        let dead_addr = "/ip4/192.168.0.130/tcp/9001";
+        mgr.record_connection(live_addr.to_string(), peer());
+        mgr.record_connection(dead_addr.to_string(), peer());
+        make_stale_dead(&mgr, dead_addr);
+
+        let dialable = mgr.dialable_addresses();
+        assert_eq!(
+            dialable.len(),
+            1,
+            "stale-dead entry must leave the dialable set when a live candidate exists"
+        );
+        assert_eq!(dialable[0].multiaddr, live_addr);
+        let preferred = mgr.get_preferred_relays(8);
+        assert_eq!(
+            preferred.len(),
+            1,
+            "stale-dead entry must leave the preferred-relay set (the bootstrap/startup-sweep source)"
+        );
+        assert_eq!(preferred[0].multiaddr, live_addr);
+    }
+
+    #[test]
+    fn stale_dead_entry_retained_as_last_resort() {
+        let (_dir, mgr) = manager();
+        let dead_addr = "/ip4/192.168.0.130/tcp/9001";
+        mgr.record_connection(dead_addr.to_string(), peer());
+        make_stale_dead(&mgr, dead_addr);
+
+        // D3c guard: decay must never empty the candidate set — a sole
+        // stale-dead candidate is retained as a last resort.
+        let dialable = mgr.dialable_addresses();
+        assert_eq!(dialable.len(), 1, "sole stale-dead candidate is retained");
+        assert_eq!(dialable[0].multiaddr, dead_addr);
+        assert_eq!(
+            mgr.get_preferred_relays(8).len(),
+            1,
+            "sole stale-dead relay candidate is retained"
+        );
+    }
+
+    #[test]
+    fn stale_dead_entry_readmitted_on_record_connection() {
+        let (_dir, mgr) = manager();
+        let live_addr = "/ip4/192.168.0.141/tcp/9001";
+        let dead_addr = "/ip4/192.168.0.130/tcp/9001";
+        mgr.record_connection(live_addr.to_string(), peer());
+        mgr.record_connection(dead_addr.to_string(), peer());
+        make_stale_dead(&mgr, dead_addr);
+        assert_eq!(mgr.dialable_addresses().len(), 1, "precondition: decayed");
+
+        // The peer re-announces itself (e.g. via discovery) and a connection
+        // succeeds: decay is not a ban — the entry is re-admitted at once.
+        mgr.record_connection(dead_addr.to_string(), peer());
+        let dialable = mgr.dialable_addresses();
+        assert_eq!(dialable.len(), 2, "revived entry must be re-admitted");
+        let revived = dialable
+            .iter()
+            .find(|e| e.multiaddr == dead_addr)
+            .expect("revived entry present");
+        assert_eq!(revived.failure_count, 0);
+        assert_eq!(mgr.get_preferred_relays(8).len(), 2);
+    }
+
+    #[test]
+    fn recent_failures_do_not_decay() {
+        // D3c pin: failures accumulated minutes ago (radio flap) with a
+        // recent last success must NOT decay — demote-only, exactly as
+        // before this cure.
+        let (_dir, mgr) = manager();
+        let live_addr = "/ip4/192.168.0.141/tcp/9001";
+        let flapping_addr = "/ip4/192.168.0.130/tcp/9001";
+        mgr.record_connection(live_addr.to_string(), peer());
+        mgr.record_connection(flapping_addr.to_string(), peer());
+        for _ in 0..LEDGER_DEAD_FAILURE_THRESHOLD {
+            mgr.record_failure(flapping_addr.to_string());
+        }
+        let dialable = mgr.dialable_addresses();
+        assert_eq!(
+            dialable.len(),
+            2,
+            "recently-failing entry with a fresh last_seen must not decay"
+        );
+        assert_eq!(
+            mgr.get_preferred_relays(8).len(),
+            2,
+            "recently-failing relay must not decay either"
+        );
+    }
+
+    #[test]
+    fn bootstrap_entry_exempt_from_decay() {
+        let (_dir, mgr) = manager();
+        let live_addr = "/ip4/192.168.0.141/tcp/9001";
+        let seed_addr = "/ip4/192.168.0.150/tcp/9001";
+        mgr.record_connection(live_addr.to_string(), peer());
+        mgr.add_bootstrap(seed_addr, None);
+        // Age and fail the bootstrap entry far past the decay window.
+        {
+            let mut entries = mgr.entries.lock();
+            let entry = entries
+                .iter_mut()
+                .find(|e| e.multiaddr == seed_addr)
+                .expect("bootstrap entry must exist");
+            entry.failure_count = 82;
+            entry.last_seen = Some(
+                current_timestamp().saturating_sub(LEDGER_STALE_DECAY_MS + 60_000),
+            );
+        }
+        let dialable = mgr.dialable_addresses();
+        assert!(
+            dialable.iter().any(|e| e.multiaddr == seed_addr),
+            "operator-seeded bootstrap entries are exempt from decay"
+        );
+    }
+
     #[test]
     fn live_peer_disclosure_allows_dead_tier_sibling_addresses() {
         let (_dir, mgr) = manager();
@@ -5269,6 +5462,16 @@ rx_history",
         // endpoint that accumulated local-epoch failures (failure_count >= the
         // old LEDGER_DEAD_FAILURE_THRESHOLD) must remain dialable and must NOT
         // be disclosed to exchange peers at a better rank than healthy ones.
+        //
+        // FIELD-LOG CURE L2 reconciliation: the fixtures use CURRENT
+        // timestamps. The pre-L2 literals (7000/7001 ms) put the last
+        // success in 1970, which under the L2 staleness decay makes the
+        // flapping entry stale-dead (failure_count >= threshold AND last
+        // success older than LEDGER_STALE_DECAY_MS) and therefore excluded
+        // while a live candidate exists — the new, registered behavior,
+        // pinned by stale_dead_entry_excluded_when_live_candidate_exists.
+        // D3c's demote-not-exclude governs RECENT failures, pinned here and
+        // by recent_failures_do_not_decay.
         let (_dir, mgr) = manager();
         let healthy = "/ip4/198.51.100.40/tcp/9001".to_string();
         let flapping = "/ip4/198.51.100.41/tcp/9001".to_string();
@@ -5281,7 +5484,7 @@ rx_history",
                 nickname: None,
                 success_count: 1,
                 failure_count: 2,
-                last_seen: Some(7000),
+                last_seen: Some(current_timestamp()),
                 topics: Vec::new(),
 
                 locally_verified: true,
@@ -5297,7 +5500,7 @@ rx_history",
                 nickname: None,
                 success_count: 1,
                 failure_count: 5,
-                last_seen: Some(7001),
+                last_seen: Some(current_timestamp() + 1),
                 topics: Vec::new(),
 
                 locally_verified: false,

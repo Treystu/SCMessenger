@@ -168,8 +168,28 @@ class ConversationsViewModel @Inject constructor(
     }
 
     /**
-     * Send a message to a peer.
+     * FIELD-LOG CURE L3 (#831): UI entry point for sending. The send runs in
+     * [viewModelScope], which outlives the chat composition.
+     *
+     * The field failure (2026-12-10 12:00:32, traceId=3ce96b85): ChatScreen
+     * launched the suspend [sendMessage] in rememberCoroutineScope(); when
+     * the composition left mid-send, the whole repository send chain was
+     * cancelled with LeftCompositionCancellationException and the message
+     * only survived because the core outbox caught it. A send, once
+     * initiated, must complete or fail on its own merits — the composition
+     * lifecycle must never be able to cancel it. The outbox remains a
+     * safety net for genuine transport failure, not the normal path.
+     *
+     * [onResult] is invoked on the main dispatcher (viewModelScope) with the
+     * send outcome, so callers may update UI state from it directly.
      */
+    fun sendMessageFromUi(peerId: String, content: String, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val success = sendMessage(peerId, content)
+            onResult(success)
+        }
+    }
+
     /**
      * Send a message to a peer.
      */

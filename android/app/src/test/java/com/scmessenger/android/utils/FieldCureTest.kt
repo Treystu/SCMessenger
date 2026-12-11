@@ -71,6 +71,61 @@ class FieldCureTest {
         )
     }
 
+    // ---- L5: farm profile settings fence (FIELD-LOG CURE, #831) -----------
+
+    private fun meshSettings(
+        internet: Boolean,
+        aware: Boolean,
+        direct: Boolean
+    ) = uniffi.api.MeshSettings(
+        relayEnabled = true,
+        maxRelayBudget = 200u,
+        batteryFloor = 20u,
+        bleEnabled = true,
+        wifiAwareEnabled = aware,
+        wifiDirectEnabled = direct,
+        internetEnabled = internet,
+        discoveryMode = uniffi.api.DiscoveryMode.NORMAL,
+        onionRouting = false,
+        coverTrafficEnabled = false,
+        messagePaddingEnabled = false,
+        timingObfuscationEnabled = false,
+        notificationsEnabled = true,
+        notifyDmEnabled = true,
+        notifyDmRequestEnabled = true,
+        notifyDmInForeground = true,
+        notifyDmRequestInForeground = true,
+        soundEnabled = true,
+        badgeEnabled = true,
+        requirePq = false
+    )
+
+    @Test
+    fun farmProfileForcesOutOfProfileTransportsOff() {
+        // The field log's loaded settings: internetEnabled=true on the
+        // LAN-only build. The fence must clear all three out-of-profile
+        // flags while leaving the in-profile settings untouched.
+        val fenced = LanOnlyPolicy.farmProfileSettings(
+            meshSettings(internet = true, aware = true, direct = true)
+        )
+        assertFalse(fenced.internetEnabled)
+        assertFalse(fenced.wifiAwareEnabled)
+        assertFalse(fenced.wifiDirectEnabled)
+        assertTrue("BLE is in profile and untouched", fenced.bleEnabled)
+        assertTrue(fenced.relayEnabled)
+        assertEquals(uniffi.api.DiscoveryMode.NORMAL, fenced.discoveryMode)
+    }
+
+    @Test
+    fun farmProfileIsIdempotentOnAlreadyFencedSettings() {
+        val already = meshSettings(internet = false, aware = false, direct = false)
+        val fenced = LanOnlyPolicy.farmProfileSettings(already)
+        assertFalse(fenced.internetEnabled)
+        assertFalse(fenced.wifiAwareEnabled)
+        assertFalse(fenced.wifiDirectEnabled)
+        assertEquals(already, fenced)
+    }
+
     // ---- E3: ConversationStats --------------------------------------------
 
     private fun record(

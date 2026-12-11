@@ -392,13 +392,6 @@ class ChatViewModel @Inject constructor(
     }
 
     /**
-     * Get retry delay for a given attempt count (for display in message retry timing).
-     */
-    fun getRetryDelayForAttempt(attemptCount: Int): Long {
-        return meshRepository.getRetryDelay(attemptCount)
-    }
-
-    /**
      * Check if a message should be retried.
      */
     fun shouldRetryMessage(messageId: String): Boolean {

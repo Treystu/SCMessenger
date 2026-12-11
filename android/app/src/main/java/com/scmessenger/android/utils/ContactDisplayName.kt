@@ -72,3 +72,26 @@ fun Contact.displayName(fallbackId: String): String {
         else -> fallbackId.trim().ifEmpty { normalizeContactNickname(nickname) ?: "" }
     }
 }
+
+/**
+ * FIELD-LOG CURE L6 (#831): the synthetic placeholder label for a peer whose
+ * name has not been exchanged yet — "peer-<first 8 of the id>". This is the
+ * same synthetic form auto-created contact records already carry in their
+ * nickname field (see [isSyntheticFallbackNickname]); it presents an honest
+ * "unnamed peer" state. The raw identity hash must never be presented AS a
+ * name: the field build rendered the chat title as the truncated hash
+ * ("6b7417547a22..."), which reads as an identifier, not a person, and
+ * masquerades as a resolved name.
+ */
+fun syntheticPeerLabel(peerId: String): String {
+    val id = peerId.trim()
+    return if (id.isEmpty()) "peer-unknown" else "peer-" + id.take(8).lowercase()
+}
+
+/**
+ * Display name for a contact, falling back to the honest unnamed-peer
+ * placeholder ([syntheticPeerLabel]) when no name has been exchanged yet —
+ * never to the raw identity hash.
+ */
+fun Contact.displayNameOrUnnamed(peerId: String): String =
+    displayName(syntheticPeerLabel(peerId))

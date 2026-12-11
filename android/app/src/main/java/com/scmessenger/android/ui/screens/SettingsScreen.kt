@@ -653,6 +653,10 @@ fun MeshSettingsSection(
                 enabled = !isLoading
             )
 
+            // FIELD-LOG CURE L5 (#831): WiFi Aware / WiFi Direct settings
+            // are absent in the LAN_ONLY farm build (out of profile — the
+            // transports never start), same as the internet toggle below.
+            if (!BuildConfig.LAN_ONLY) {
             SwitchPreference(
                 title = stringResource(R.string.settings_label_wifi_aware),
                 subtitle = stringResource(R.string.settings_description_wifi_aware),
@@ -668,6 +672,7 @@ fun MeshSettingsSection(
                 onCheckedChange = { onUpdateSetting { vm -> vm.updateWifiDirectEnabled(it) } },
                 enabled = !isLoading
             )
+            }
 
             // LAN-ONLY CUT: internet toggle hidden (see MeshSettingsScreen).
             if (!BuildConfig.LAN_ONLY) {
