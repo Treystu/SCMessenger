@@ -297,6 +297,13 @@ pub struct MeshService {
     nat_status: std::sync::Arc<Mutex<String>>,
     relay_budget: std::sync::Arc<Mutex<u32>>,
     swarm_headless_mode: std::sync::Arc<Mutex<Option<bool>>>,
+    /// FARM PROFILE (F1): LAN-only mode flag, set by the platform layer
+    /// (Android LAN_ONLY builds via `set_lan_only_mode`) before the swarm
+    /// starts. When set, `start_swarm` builds a LAN-scoped swarm config:
+    /// per-interface LAN binds on the preferred port only, no common or
+    /// random ports, no QUIC or WebSocket listeners. Read live at each
+    /// swarm (re)start, so a mode set before a restart applies to it.
+    lan_only_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
     current_device_profile: Mutex<Option<DeviceProfile>>,
     /// Last (has_wifi, has_cellular) reported by the platform, so only a
     /// genuine change is forwarded to the swarm as a revival wake.
@@ -332,6 +339,7 @@ impl MeshService {
             nat_status: std::sync::Arc::new(Mutex::new("unknown".to_string())),
             relay_budget: std::sync::Arc::new(Mutex::new(200)),
             swarm_headless_mode: std::sync::Arc::new(Mutex::new(None)),
+            lan_only_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             current_device_profile: Mutex::new(None),
             last_network: Mutex::new(None),
             device_state: Arc::new(RwLock::new(None)),
@@ -365,6 +373,7 @@ impl MeshService {
             nat_status: std::sync::Arc::new(Mutex::new("unknown".to_string())),
             relay_budget: std::sync::Arc::new(Mutex::new(200)),
             swarm_headless_mode: std::sync::Arc::new(Mutex::new(None)),
+            lan_only_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             current_device_profile: Mutex::new(None),
             last_network: Mutex::new(None),
             device_state: Arc::new(RwLock::new(None)),
@@ -402,6 +411,7 @@ impl MeshService {
             nat_status: std::sync::Arc::new(Mutex::new("unknown".to_string())),
             relay_budget: std::sync::Arc::new(Mutex::new(200)),
             swarm_headless_mode: std::sync::Arc::new(Mutex::new(None)),
+            lan_only_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             current_device_profile: Mutex::new(None),
             last_network: Mutex::new(None),
             device_state: Arc::new(RwLock::new(None)),
@@ -696,6 +706,30 @@ impl MeshService {
         *slot = bridge;
     }
 
+    /// FARM PROFILE (F1): declare that this service runs the LAN-only
+    /// profile. The platform layer (an Android LAN_ONLY build) calls this
+    /// once, right after construction and before `start_swarm`. The flag
+    /// is read at every swarm (re)start: while set, the swarm is built
+    /// with a LAN-scoped listener plan (per-interface LAN binds on the
+    /// preferred port only; no common/random ports, no QUIC listener, no
+    /// WebSocket listener) so the profile governs the transport layer and
+    /// not only the settings layer. Default is off — stock builds are
+    /// unaffected.
+    pub fn set_lan_only_mode(&self, enabled: bool) {
+        self.lan_only_mode
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!(
+            "MeshService LAN-only mode {}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+    }
+
+    /// Whether LAN-only mode is set (see `set_lan_only_mode`).
+    pub fn lan_only_mode(&self) -> bool {
+        self.lan_only_mode
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Update keepalive interval for a peer connection.
     ///
     /// Async FFI (Issue 5): exported to Kotlin as a `suspend fun`.
@@ -892,6 +926,9 @@ impl MeshService {
         let swarm_mode_state = self.swarm_headless_mode.clone();
         let service_storage_path = self.storage_path.clone();
         let stats = self.stats.clone();
+        // FARM PROFILE (F1): cloned into the swarm thread like every other
+        // field it needs; the LAN-only flag shapes the listener plan.
+        let lan_only_mode = self.lan_only_mode.clone();
         // Dialability on Cellular (seeding-security): the two
         // `is_dialable_multiaddr` sites below switch to `NetworkMode::Public`
         // when the device is on cellular, because LAN addresses are not
@@ -961,6 +998,8 @@ impl MeshService {
                               });
                               let multiport_config = crate::transport::multiport::MultiPortConfig {
                                   preferred_port,
+                                  lan_only: lan_only_mode
+                                      .load(std::sync::atomic::Ordering::Relaxed),
                                   ..Default::default()
                               };
 
@@ -5477,6 +5516,199 @@ mod tests {
             "start_swarm must not report success before SwarmBridge is usable"
         );
         service.stop();
+    }
+
+    #[test]
+    fn lan_only_swarm_listeners_are_lan_scoped() {
+        // FARM PROFILE (F1): with LAN-only mode set, the started swarm must
+        // listen ONLY on LAN-scoped addresses at the requested port — the
+        // field build exposed a globally-routable IPv6 on 443/80/8080/
+        // 9090/9001 plus QUIC and WebSocket (9002) wildcard listeners.
+        let dir = tempdir().unwrap();
+        let service = Arc::new(MeshService::with_storage(
+            MeshServiceConfig {
+                discovery_interval_ms: 5_000,
+                battery_floor_pct: 20,
+            },
+            dir.path().to_str().unwrap().to_string(),
+        ));
+        service.set_lan_only_mode(true);
+        assert!(service.lan_only_mode());
+        service.clone().start().unwrap();
+
+        service
+            .start_swarm("/ip4/0.0.0.0/tcp/19301".to_string(), Vec::new())
+            .expect("LAN-only swarm start must succeed");
+
+        let handle = service
+            .get_swarm_bridge()
+            .handle
+            .lock()
+            .clone()
+            .expect("bridge handle installed");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Binds register asynchronously; poll briefly for a stable set.
+        let mut listeners = Vec::new();
+        for _ in 0..50 {
+            listeners = rt.block_on(handle.get_listeners()).unwrap_or_default();
+            if !listeners.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!listeners.is_empty(), "LAN-only swarm must be listening");
+        // Evidence print: the exercised code path's actual listener set,
+        // captured by the farm-profile evidence run (test --nocapture).
+        eprintln!("[LAN-ONLY-EVIDENCE] listeners={listeners:?}");
+        for addr in &listeners {
+            let s = addr.to_string();
+            assert!(
+                !s.contains("/ws") && !s.contains("quic"),
+                "no WebSocket/QUIC listener in LAN-only mode: {s}"
+            );
+            let mut ip: Option<std::net::IpAddr> = None;
+            let mut port: Option<u16> = None;
+            for proto in addr.iter() {
+                match proto {
+                    libp2p::multiaddr::Protocol::Ip4(v4) => ip = Some(std::net::IpAddr::V4(v4)),
+                    libp2p::multiaddr::Protocol::Ip6(v6) => ip = Some(std::net::IpAddr::V6(v6)),
+                    libp2p::multiaddr::Protocol::Tcp(p) => port = Some(p),
+                    libp2p::multiaddr::Protocol::Udp(p) => port = Some(p),
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                port,
+                Some(19301),
+                "LAN-only swarm binds the requested port only: {s}"
+            );
+            let ip = ip.expect("listener carries an IP");
+            assert!(
+                ip.is_unspecified()
+                    || crate::transport::multiport::is_lan_scoped_ip(&ip),
+                "LAN-only listener must be LAN-scoped (unspecified only as the no-LAN-interface fallback): {s}"
+            );
+        }
+        service.stop();
+    }
+
+    #[test]
+    fn u1_connected_peer_send_delivers_over_live_connection() {
+        // U1 (canonical unification, send-path leg): two production-path MeshServices,
+        // LAN-only, loopback. A dials B, waits for the connection, then
+        // sends over the live connection. Field evidence (2026-12-10) shows
+        // sends failing on every transport while the route layer reports
+        // the peer connected; this reproduces or clears the core path.
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let cfg = || MeshServiceConfig {
+            discovery_interval_ms: 5_000,
+            battery_floor_pct: 20,
+        };
+        let a = Arc::new(MeshService::with_storage(
+            cfg(),
+            dir_a.path().to_str().unwrap().to_string(),
+        ));
+        let b = Arc::new(MeshService::with_storage(
+            cfg(),
+            dir_b.path().to_str().unwrap().to_string(),
+        ));
+        a.set_lan_only_mode(true);
+        b.set_lan_only_mode(true);
+        a.clone().start().unwrap();
+        b.clone().start().unwrap();
+        // Mirror the app flow: initialize the identity before the swarm
+        // starts, so the swarm runs the full identity keypair (without
+        // this the service falls back to a headless network key).
+        a.get_core().expect("A core").grant_consent();
+        b.get_core().expect("B core").grant_consent();
+        a.get_core().expect("A core").initialize_identity().unwrap();
+        b.get_core().expect("B core").initialize_identity().unwrap();
+        a.start_swarm("/ip4/127.0.0.1/tcp/19421".to_string(), Vec::new())
+            .expect("A swarm start");
+        b.start_swarm("/ip4/127.0.0.1/tcp/19422".to_string(), Vec::new())
+            .expect("B swarm start");
+
+        let a_bridge = a.get_swarm_bridge();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // Dial B's listener address with its /p2p/ component, exactly
+            // as production connectToPeer candidates are built.
+            let b_info = b.get_core().expect("B core").get_identity_info();
+            let b_peer_id = crate::store::ledger_entry::peer_id_from_public_key_hex(
+                &b_info.public_key_hex.expect("B public key hex"),
+            )
+            .expect("B libp2p peer id from public key");
+            // Reach B over loopback via the trusted-local-proxy dial: the
+            // sandbox returns EPERM for every non-loopback connect (proven
+            // with a raw socket probe), and the dial filter refuses
+            // loopback for ordinary dials by design — the trusted proxy
+            // dial is the only entry point that can open a real connection
+            // in this environment. The connection, handshake, and the send
+            // under test are the genuine production swarm paths.
+            let dial_addr = format!("/ip4/127.0.0.1/tcp/19422/p2p/{b_peer_id}");
+            eprintln!("[U1-EXP] dialing B at {dial_addr}");
+            a_bridge
+                .dial_trusted_local_proxy(dial_addr)
+                .await
+                .expect("A dial B (trusted local proxy)");
+            let mut b_peer: Option<String> = None;
+            for _ in 0..100 {
+                let peers = a_bridge.get_peers().await;
+                if let Some(p) = peers.into_iter().next() {
+                    b_peer = Some(p);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let b_peer = b_peer.expect("A must report B as a connected peer");
+            eprintln!("[U1-EXP] connected: A peers include B={b_peer}");
+            let payload = b"u1-experiment-envelope-payload".to_vec();
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                a_bridge.send_message_status(b_peer.clone(), payload.clone(), None, None),
+            )
+            .await;
+            eprintln!("[U1-EXP] send_message_status outcome: {outcome:?}");
+            assert!(
+                matches!(outcome, Ok(None)),
+                "a send over a live connection must be accepted by the peer: {outcome:?}"
+            );
+
+            // Variant 2: WS13 tight-pair metadata with B's CORRECT identity
+            // and device ids (the Android layer passes these in production).
+            let b_info2 = b.get_core().expect("B core").get_identity_info();
+            let outcome2 = tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                a_bridge.send_message_status(
+                    b_peer.clone(),
+                    payload.clone(),
+                    b_info2.identity_id.clone(),
+                    b_info2.device_id.clone(),
+                ),
+            )
+            .await;
+            eprintln!("[U1-EXP] send with correct tight-pair metadata: {outcome2:?}");
+            assert!(matches!(outcome2, Ok(None)));
+
+            // Variant 3: a STALE intended device id (the field shape: the
+            // sender's contact record names a device the receiver no
+            // longer claims). Observe whether the send is rejected.
+            let outcome3 = tokio::time::timeout(
+                std::time::Duration::from_secs(45),
+                a_bridge.send_message_status(
+                    b_peer.clone(),
+                    payload,
+                    b_info2.identity_id.clone(),
+                    Some("stale-device-id-000000000000".to_string()),
+                ),
+            )
+            .await;
+            eprintln!("[U1-EXP] send with stale intended device id: {outcome3:?}");
+            assert!(matches!(outcome3, Ok(None)));
+        });
+        a.stop();
+        b.stop();
     }
 
     #[test]

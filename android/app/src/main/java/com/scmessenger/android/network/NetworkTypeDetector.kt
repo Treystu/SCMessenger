@@ -57,6 +57,11 @@ class NetworkTypeDetector @Inject constructor(
 
     /** Heuristic: check if the cellular network blocks non-standard ports (9001, 9010). */
     private suspend fun isCellularPortRestricted(): Boolean {
+        // FARM-PROFILE CURE F2 (#830 c.7610863756): in a LAN_ONLY build
+        // this heuristic never runs — it dials 8.8.8.8, and the farm
+        // profile permits zero non-LAN dials. No probe evidence is
+        // reported as "not restricted" rather than fabricating a reading.
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY) return false
         return isPortBlocked("8.8.8.8", 9001) && isPortBlocked("8.8.8.8", 9010)
     }
 

@@ -219,6 +219,16 @@ class TransportManager @JvmOverloads constructor(
                     activeTransports[TransportType.TCP_MDNS] = true
                 },
                 getLocalPeerId = getLocalPeerId,
+                // FARM-PROFILE CURE F5 (#830 c.7610863756): in a LAN_ONLY
+                // build the probe set is the cured LAN_PORTS set (9001
+                // first, 9002 excluded — it is the WebSocket port and is
+                // not bare-TCP dialable, C-01). The standard build keeps
+                // the upstream default [9001, 9002] (SubnetProbe default).
+                targetPorts = if (com.scmessenger.android.BuildConfig.LAN_ONLY) {
+                    com.scmessenger.android.utils.LanOnlyPolicy.LAN_PROBE_PORTS.toIntArray()
+                } else {
+                    intArrayOf(9001, 9002)
+                },
                 cadence = discoveryCadences?.cadenceFor(com.scmessenger.android.transport.discovery.DiscoveryLane.LAN)
             )
             subnetProbe = probe

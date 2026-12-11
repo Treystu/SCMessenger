@@ -4584,6 +4584,20 @@ pub async fn start_swarm_with_config(
         // Start listening on ports
         let mut bind_results = Vec::new();
 
+        // FARM PROFILE (F1): a LAN-only config scopes EVERY listener this
+        // function adds — the multiport plan above and the QUIC / WebSocket
+        // listeners below — to the LAN. Read the flag before the config is
+        // consumed by the multiport branch.
+        let lan_only = multiport_config
+            .as_ref()
+            .map(|c| c.lan_only)
+            .unwrap_or(false);
+        if lan_only {
+            tracing::info!(
+                "LAN-only profile: listeners are LAN-scoped (per-interface binds, preferred port only; QUIC and WebSocket listeners skipped)"
+            );
+        }
+
         if let Some(config) = multiport_config {
             // Multi-port mode: Try binding to all configured ports
             tracing::info!("Starting multi-port adaptive listening");
@@ -4641,7 +4655,11 @@ pub async fn start_swarm_with_config(
         // Expose a QUIC-v1 listener for NAT traversal and future relay-circuit upgrades.
         // Uses quic-v1 (RFC 9001) which is the modern standard in libp2p; the legacy /quic
         // protocol tag is not supported by libp2p ≥ 0.53 SwarmBuilder.
-        if let Ok(quic_addr) = "/ip4/0.0.0.0/udp/0/quic-v1".parse::<Multiaddr>() {
+        // FARM PROFILE (F1): skipped in LAN-only mode — a wildcard UDP
+        // listener is an internet-facing surface, out of profile.
+        if lan_only {
+            tracing::info!("LAN-only profile: QUIC-v1 listener skipped");
+        } else if let Ok(quic_addr) = "/ip4/0.0.0.0/udp/0/quic-v1".parse::<Multiaddr>() {
             match swarm.listen_on(quic_addr.clone()) {
                 Ok(_) => tracing::info!("[OK] Bound QUIC-v1 listener {}", quic_addr),
                 Err(e) => tracing::debug!("QUIC-v1 listener not available ({}): {}", quic_addr, e),
@@ -4651,7 +4669,11 @@ pub async fn start_swarm_with_config(
         }
 
         // ADDED: Always expose a WebSocket listener for WASM bridge on 9002
-        if let Ok(ws_addr) = "/ip4/0.0.0.0/tcp/9002/ws".parse::<Multiaddr>() {
+        // FARM PROFILE (F1): skipped in LAN-only mode — 9002 is the WS port,
+        // excluded from the farm profile's dial set (C-01) and listener set.
+        if lan_only {
+            tracing::info!("LAN-only profile: WebSocket listener (9002) skipped");
+        } else if let Ok(ws_addr) = "/ip4/0.0.0.0/tcp/9002/ws".parse::<Multiaddr>() {
             match swarm.listen_on(ws_addr.clone()) {
                 Ok(_) => tracing::info!("[OK] Bound WebSocket listener {}", ws_addr),
                 Err(e) => tracing::warn!(

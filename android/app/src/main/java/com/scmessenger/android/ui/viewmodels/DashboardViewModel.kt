@@ -57,23 +57,19 @@ class DashboardViewModel @Inject constructor(
     private val _observablePeers = MutableStateFlow<List<String>>(emptyList())
     val observablePeers: StateFlow<List<String>> = _observablePeers.asStateFlow()
 
-    // Peer counts from discovery tracking
-    val fullPeersCount = meshRepository.discoveredPeers.map { discovered ->
-        deduplicateDiscoveredPeers(discovered).values.count { peer -> peer.isFull }
-    }
+    // Peer counts — U1: counters count canonical nodes, i.e. exactly the
+    // unified _peers list the Discovered Nodes surface renders. The previous
+    // source (the raw discoveredPeers map) includes ledger-seeded gossip
+    // entries, so the header counted nodes this device never discovered
+    // (2026-12-10 field session: 4 nodes for 2 people).
+    val fullPeersCount = _peers.map { peers -> peers.count { peer -> peer.isFull } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    // Headless = any discovered node without a confirmed identity (relay and non-relay share this bucket).
-    val headlessPeersCount = meshRepository.discoveredPeers.map { discovered ->
-        deduplicateDiscoveredPeers(discovered).values.count { peer ->
-            !peer.isFull
-        }
-    }
+    // Headless = any canonical node without a confirmed identity (relay and non-relay share this bucket).
+    val headlessPeersCount = _peers.map { peers -> peers.count { peer -> !peer.isFull } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
-    val totalPeersCount = meshRepository.discoveredPeers.map { discovered ->
-        deduplicateDiscoveredPeers(discovered).size
-    }
+    val totalPeersCount = _peers.map { peers -> peers.size }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     // UNIFICATION_V2: _peers.size is authoritative total; totalPeersCount is discovered-only legacy
@@ -468,10 +464,17 @@ class DashboardViewModel @Inject constructor(
                     val eRawId = e.peerId ?: ""
                     val eKey = (canonicalHexForAnyId(eRawId, e.publicKey)?.lowercase() ?: eRawId.lowercase())
                     if (eKey.isEmpty() || eKey != k) continue
-                    // Only DIRECT (non-circuit) addresses with a proven connection count as online; relayed alias = offline.
-                    if (e.multiaddr.contains("/p2p-circuit/")) continue
-                    if ((e.failureCount ?: 0u) > 0u) continue
-                    if (isRecent(e.lastSeen)) return true
+                    // U1: only a DIRECT address with a connection THIS node
+                    // proved (CanonicalNodeGate) counts as online; gossip
+                    // entries are born success=0/failure=0 and must never
+                    // mark a node online.
+                    if (com.scmessenger.android.data.CanonicalNodeGate.isProvenDirectEntry(
+                            isCircuitAddress = e.multiaddr.contains("/p2p-circuit/"),
+                            successCount = e.successCount ?: 0u,
+                            failureCount = e.failureCount ?: 0u,
+                            isRecent = isRecent(e.lastSeen)
+                        )
+                    ) return true
                 }
                 return false
             }
@@ -497,9 +500,43 @@ class DashboardViewModel @Inject constructor(
             }
             val nowSec = System.currentTimeMillis() / 1000
             val sevenDaysAgoSec = nowSec - 7L * 24 * 3600
+            // U1 (canonical unification): a node learned ONLY from another
+            // peer's ledger gossip — never observed first-hand by this node
+            // (no live discovery this session, no ledger entry with a
+            // success THIS node recorded), not a saved contact, not
+            // genuinely online — is a routing record, not a node. In the
+            // LAN-only profile it must not appear in the unified peer list
+            // (the Discovered Nodes surface) at all; in the 2026-12-10
+            // field session two such gossip entries presented as extra
+            // nodes next to the one real peer. First-hand evidence: the
+            // repository's liveDiscoveredKeys set (written only by live
+            // discovery/identify/BLE/inbound paths) or a proven ledger
+            // history (successCount > 0 can only be written by this node's
+            // own record_connection — gossip merges are born 0/0).
+            val liveKeys = meshRepository.liveDiscoveredKeys.value
+            fun hasProvenLedgerHistory(key: String): Boolean {
+                val k = key.lowercase()
+                return ledgerEntries.any { e ->
+                    val eRawId = e.peerId ?: ""
+                    val eKey = (canonicalHexForAnyId(eRawId, e.publicKey)?.lowercase() ?: eRawId.lowercase())
+                    eKey == k && (e.successCount ?: 0u) > 0u
+                }
+            }
             val filtered = deduped.filter { peer ->
-                if (peer.isOnline) return@filter true
-                if (peer.peerId.trim() in contactIds) return@filter true
+                val canonKey = canonicalHexForAnyId(peer.peerId, null)?.lowercase() ?: peer.peerId.lowercase()
+                val isLive = peer.peerId.lowercase() in liveKeys || canonKey in liveKeys
+                val proven = hasProvenLedgerHistory(canonKey) || hasProvenLedgerHistory(peer.peerId)
+                if (com.scmessenger.android.data.CanonicalNodeGate.isCanonicalNode(
+                        isOnline = peer.isOnline,
+                        isContact = peer.peerId.trim() in contactIds,
+                        isLiveDiscovered = isLive,
+                        hasProvenHistory = proven
+                    )
+                ) return@filter true
+                if (com.scmessenger.android.BuildConfig.LAN_ONLY) {
+                    Timber.d("U1 gossip-only node excluded from peer list: ${peer.peerId.take(16)} (no first-hand evidence, not a contact, not online)")
+                    return@filter false
+                }
                 val lastSeenSec = peer.lastSeen?.toEpochSeconds() ?: 0L
                 // Keep if lastSeen within 7-day retention window, drop very stale non-contacts.
                 // Future timestamps (clock skew) are kept rather than dropped — treat as recent.

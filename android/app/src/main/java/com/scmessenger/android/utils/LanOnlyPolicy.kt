@@ -35,6 +35,34 @@ object LanOnlyPolicy {
      */
     val LAN_PORTS: Set<Int> = setOf(9001, 443, 80, 8080, 9090)
 
+    /**
+     * FARM-PROFILE CURE F5 (#830 c.7610863756): the SubnetProbe target set
+     * in the farm profile — exactly [LAN_PORTS], the dedicated swarm port
+     * first. The upstream default probes [9001, 9002]; 9002 is the
+     * WebSocket port, excluded from the cured LAN_PORTS dial set (C-01),
+     * so the probe set is aligned with the dial set: a probe hit is
+     * dialable as bare TCP, and no probe is spent on a port the dialer
+     * would refuse.
+     */
+    val LAN_PROBE_PORTS: List<Int> = listOf(9001, 443, 80, 8080, 9090)
+
+    /**
+     * Whether a probe target host is a LAN host. Only IP literals can be
+     * verified: a hostname is not LAN-verifiable (it may resolve off-LAN),
+     * so hostnames are NOT LAN hosts for probing purposes. Used by the
+     * F2 cure: in a LAN_ONLY build no diagnostics or port probe may dial
+     * a non-LAN target (the field build probed 8.8.8.8).
+     */
+    fun isLanHost(host: String): Boolean {
+        val h = host.trim().trim('[', ']')
+        if (h.isEmpty()) return false
+        return if (h.contains(':')) {
+            isPrivateOrLocalIpv6(h)
+        } else {
+            isPrivateOrLocalIpv4(h)
+        }
+    }
+
     private val IPV4_PART = Regex("^/ip4/([0-9.]+)/tcp/(\\d+)(/.*)?$")
     private val IPV6_PART = Regex("^/ip6/([^/]+)/tcp/(\\d+)(/.*)?$")
 

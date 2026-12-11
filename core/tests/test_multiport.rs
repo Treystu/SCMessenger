@@ -14,6 +14,7 @@ fn test_generate_listen_addresses() {
         enable_ipv4: true,
         enable_ipv6: false,
         preferred_port: None,
+        lan_only: false,
     };
 
     let addresses = multiport::generate_listen_addresses(&config);
@@ -73,6 +74,7 @@ fn test_ipv4_only_mode() {
         enable_ipv4: true,
         enable_ipv6: false,
         preferred_port: None,
+        lan_only: false,
     };
 
     let addresses = multiport::generate_listen_addresses(&config);
@@ -114,6 +116,7 @@ fn test_ipv6_only_mode() {
         enable_ipv4: false,
         enable_ipv6: true,
         preferred_port: None,
+        lan_only: false,
     };
 
     let addresses = multiport::generate_listen_addresses(&config);
@@ -155,6 +158,7 @@ fn test_custom_ports_only() {
         enable_ipv4: true,
         enable_ipv6: false,
         preferred_port: None,
+        lan_only: false,
     };
 
     let addresses = multiport::generate_listen_addresses(&config);
@@ -387,6 +391,7 @@ async fn test_multiport_swarm_integration() {
         enable_ipv4: true,
         enable_ipv6: false,
         preferred_port: None,
+        lan_only: false,
     };
 
     let (event_tx, _event_rx) = tokio::sync::mpsc::channel(256);

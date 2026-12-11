@@ -37,6 +37,13 @@ pub struct MultiPortConfig {
     pub enable_ipv6: bool,
     /// Preferred port to try first (before common ports)
     pub preferred_port: Option<u16>,
+    /// LAN-only (farm) profile: the listener plan is LAN-scoped — one bind
+    /// per local LAN interface address at the preferred port only. No
+    /// wildcard binds, no common ports, no random port, no globally-routable
+    /// address. Set by the mobile bridge when the platform build carries
+    /// the LAN-only profile (see `MeshService::set_lan_only_mode`); every
+    /// other consumer leaves it false and keeps the adaptive plan.
+    pub lan_only: bool,
 }
 
 impl Default for MultiPortConfig {
@@ -48,8 +55,59 @@ impl Default for MultiPortConfig {
             enable_ipv4: true,
             enable_ipv6: true,
             preferred_port: None,
+            lan_only: false,
         }
     }
+}
+
+/// Whether an interface address is LAN-scoped: loopback, RFC1918 private,
+/// link-local (169.254/16, fe80::/10) or IPv6 unique-local (fc00::/7).
+/// Globally-routable, unspecified, multicast and shared (CGNAT 100.64/10)
+/// addresses are NOT LAN-scoped — a carrier interface address is not the
+/// local LAN, and a public address is an internet-facing listener.
+pub fn is_lan_scoped_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            let seg0 = v6.segments()[0];
+            (0xfe80..=0xfebf).contains(&seg0) || (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// The LAN-only listener plan: one TCP bind per LAN-scoped interface
+/// address at `port`, in enumeration order, deduplicated. Pure over the
+/// supplied interface set so the plan is unit-testable without a host.
+pub fn lan_listen_addresses(
+    interface_ips: &[std::net::IpAddr],
+    port: u16,
+) -> Vec<(Multiaddr, u16)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for ip in interface_ips {
+        if !is_lan_scoped_ip(ip) || !seen.insert(*ip) {
+            continue;
+        }
+        let addr_str = match ip {
+            std::net::IpAddr::V4(v4) => format!("/ip4/{}/tcp/{}", v4, port),
+            std::net::IpAddr::V6(v6) => format!("/ip6/{}/tcp/{}", v6, port),
+        };
+        if let Ok(addr) = addr_str.parse::<Multiaddr>() {
+            out.push((addr, port));
+        }
+    }
+    out
+}
+
+/// This host's interface addresses, via the same `if-addrs` enumeration
+/// the swarm's self-address guard uses. Empty on enumeration failure.
+pub fn local_interface_ips() -> Vec<std::net::IpAddr> {
+    if_addrs::get_if_addrs()
+        .map(|ifaces| ifaces.into_iter().map(|iface| iface.ip()).collect())
+        .unwrap_or_default()
 }
 
 /// Result of attempting to bind to a port
@@ -73,6 +131,24 @@ pub enum BindResult {
 /// Ports are deduplicated across preferred_port, common_ports, additional_ports,
 /// and the ephemeral random port (0).
 pub fn generate_listen_addresses(config: &MultiPortConfig) -> Vec<(Multiaddr, u16)> {
+    // LAN-only (farm) profile: bind the preferred port on each LAN-scoped
+    // interface address and nothing else — no wildcard, no common ports,
+    // no random port. If the host enumerates no LAN interface at all, fall
+    // back to the single IPv4 wildcard on the preferred port so the node
+    // can still listen; that fallback is the ONLY wildcard a LAN-only plan
+    // can contain, and the swarm logs it as a fallback when it binds.
+    if config.lan_only {
+        let port = config.preferred_port.unwrap_or(9001);
+        let plan = lan_listen_addresses(&local_interface_ips(), port);
+        if !plan.is_empty() {
+            return plan;
+        }
+        let fallback: Multiaddr = format!("/ip4/0.0.0.0/tcp/{}", port)
+            .parse()
+            .expect("valid IPv4 TCP multiaddr format");
+        return vec![(fallback, port)];
+    }
+
     let mut addresses = Vec::new();
     let mut seen_ports = std::collections::HashSet::new();
 
@@ -295,6 +371,7 @@ mod tests {
             enable_ipv4: true,
             enable_ipv6: false,
             preferred_port: None,
+            lan_only: false,
         };
         let addresses = generate_listen_addresses(&config);
 
@@ -316,6 +393,7 @@ mod tests {
             enable_ipv4: true,
             enable_ipv6: false,
             preferred_port: None,
+            lan_only: false,
         };
         let addresses = generate_listen_addresses(&config);
 
@@ -416,6 +494,7 @@ mod tests {
                 enable_ipv4,
                 enable_ipv6,
                 preferred_port: Some(9002),
+                lan_only: false,
             };
 
             let addresses = generate_listen_addresses(&config);
@@ -454,6 +533,7 @@ mod tests {
                 enable_ipv4: true,
                 enable_ipv6: true,
                 preferred_port: Some(443),
+                lan_only: false,
             },
             MultiPortConfig {
                 enable_common_ports: true,
@@ -462,6 +542,7 @@ mod tests {
                 enable_ipv4: true,
                 enable_ipv6: false,
                 preferred_port: Some(80),
+                lan_only: false,
             },
         ];
 
@@ -498,6 +579,7 @@ mod tests {
             enable_ipv4: true,
             enable_ipv6: true,
             preferred_port: Some(9000),
+            lan_only: false,
         };
 
         let addresses = generate_listen_addresses(&config);
@@ -593,5 +675,80 @@ mod tests {
         assert!(report.contains("443"));
         assert!(!report.contains("/tcp/80 ("));
         assert!(!report.contains("/tcp/8080 ("));
+    }
+
+    // FARM PROFILE (F1): the LAN-only listener plan must contain only
+    // LAN-scoped interface binds at the preferred port — the field build
+    // listened on a globally-routable IPv6 (2600:380:...) on five ports
+    // because the plan was wildcards + common ports.
+    #[test]
+    fn lan_plan_binds_only_lan_scoped_interfaces_at_preferred_port() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let ifaces = vec![
+            IpAddr::V4(Ipv4Addr::new(192, 168, 0, 42)), // farm LAN
+            IpAddr::V4(Ipv4Addr::new(10, 77, 109, 53)), // private (non-LAN iface)
+            IpAddr::V6("2600:380::1".parse::<Ipv6Addr>().unwrap()), // global v6: EXCLUDED
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),      // public v4: EXCLUDED
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),   // CGNAT shared: EXCLUDED
+            IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap()), // link-local v6
+            IpAddr::V6("fd00::7".parse::<Ipv6Addr>().unwrap()), // ULA
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),    // loopback
+            IpAddr::V4(Ipv4Addr::new(192, 168, 0, 42)), // duplicate: deduped
+        ];
+        let plan = lan_listen_addresses(&ifaces, 9001);
+        let strs: Vec<String> = plan.iter().map(|(a, _)| a.to_string()).collect();
+        assert!(strs.contains(&"/ip4/192.168.0.42/tcp/9001".to_string()));
+        assert!(strs.contains(&"/ip4/10.77.109.53/tcp/9001".to_string()));
+        assert!(strs.contains(&"/ip6/fe80::1/tcp/9001".to_string()));
+        assert!(strs.contains(&"/ip6/fd00::7/tcp/9001".to_string()));
+        assert!(strs.contains(&"/ip4/127.0.0.1/tcp/9001".to_string()));
+        assert_eq!(plan.len(), 5, "plan must exclude global/CGNAT and dedupe: {strs:?}");
+        assert!(plan.iter().all(|(_, p)| *p == 9001));
+        assert!(!strs.iter().any(|s| s.contains("2600:380")));
+        assert!(!strs.iter().any(|s| s.contains("8.8.8.8")));
+        assert!(!strs.iter().any(|s| s.contains("100.64")));
+    }
+
+    #[test]
+    fn lan_plan_empty_when_no_lan_interfaces() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let ifaces = vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))];
+        assert!(lan_listen_addresses(&ifaces, 9001).is_empty());
+    }
+
+    #[test]
+    fn lan_only_config_generates_no_wildcard_or_global_plan() {
+        let config = MultiPortConfig {
+            lan_only: true,
+            preferred_port: Some(9001),
+            ..Default::default()
+        };
+        let plan = generate_listen_addresses(&config);
+        assert!(!plan.is_empty());
+        for (addr, port) in &plan {
+            assert_eq!(*port, 9001, "LAN plan binds the preferred port only: {addr}");
+            let s = addr.to_string();
+            assert!(!s.contains("/ip6/::/"), "no IPv6 wildcard in LAN plan: {s}");
+            // The single permitted wildcard is the no-LAN-interface fallback.
+            if s.contains("/ip4/0.0.0.0/") {
+                assert_eq!(plan.len(), 1, "wildcard only as the sole fallback entry");
+                continue;
+            }
+            // Every concrete bind must be a LAN-scoped IP.
+            let ip_str = s
+                .trim_start_matches("/ip4/")
+                .trim_start_matches("/ip6/")
+                .split('/')
+                .next()
+                .unwrap()
+                .to_string();
+            let ip: std::net::IpAddr = ip_str.parse().expect("listener ip parses");
+            assert!(is_lan_scoped_ip(&ip), "LAN plan bind must be LAN-scoped: {s}");
+        }
+    }
+
+    #[test]
+    fn default_config_is_not_lan_only() {
+        assert!(!MultiPortConfig::default().lan_only);
     }
 }

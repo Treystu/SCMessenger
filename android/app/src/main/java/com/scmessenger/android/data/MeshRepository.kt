@@ -881,6 +881,19 @@ open class MeshRepository(
     private val _discoveredPeers = MutableStateFlow<Map<String, PeerDiscoveryInfo>>(emptyMap())
     open val discoveredPeers: StateFlow<Map<String, PeerDiscoveryInfo>> = _discoveredPeers.asStateFlow()
 
+    // U1 (canonical unification): canonical keys of peers THIS node has
+    // observed first-hand in this process lifetime — a live discovery event,
+    // an identify/connection, a BLE identity read, or an inbound message —
+    // recorded only in updateDiscoveredPeer, the single choke point every
+    // first-hand path funnels through. Ledger seeding
+    // (seedKnownPeersFromPersistedData) and nickname refreshes write
+    // _discoveredPeers directly and never mark here, so a node learned only
+    // from another peer's ledger gossip is absent from this set: it is a
+    // routing record, not a discovered node, and the presentation layer
+    // must not list it as one or count it.
+    private val _liveDiscoveredKeys = MutableStateFlow<Set<String>>(emptySet())
+    open val liveDiscoveredKeys: StateFlow<Set<String>> = _liveDiscoveredKeys.asStateFlow()
+
     // UNIFICATION_V2 / naming rule A-2: every node relays, so nothing here questions
     // whether a node relays. `isInfraNode` records only that a peer is infrastructure --
     // a bootstrap/infra agent or a circuit middle-hop. The role noun is `node`, not `relay`,
@@ -1716,6 +1729,17 @@ open class MeshRepository(
                 // Recreate service instance after stop/failure so start is always clean.
                 val logsDir = context.filesDir.absolutePath + "/logs"
                 meshService = uniffi.api.MeshService.withStorageAndLogs(config, storagePath, logsDir)
+                // FARM-PROFILE CURE F1 (#830 c.7610863756): hand the build
+                // profile to the core BEFORE any swarm start, so the
+                // transport layer is governed by the same profile as the
+                // settings layer — in a LAN_ONLY build the core builds a
+                // LAN-scoped swarm (per-interface LAN binds, preferred
+                // port only, no QUIC/WebSocket listeners) instead of the
+                // internet-shaped default the field log showed starting
+                // despite internetEnabled=false.
+                if (BuildConfig.LAN_ONLY) {
+                    meshService?.setLanOnlyMode(true)
+                }
             }
 
             // 1. Start the Rust Core service
@@ -1752,7 +1776,14 @@ open class MeshRepository(
             ).also { it.attach(networkDetector) }
             networkDetector.onDiscoveryEvent = { event -> reportDiscoveryEvent(event) }
             networkDetector.startMonitoring()
-            Timber.i("NetworkDetector started — cellular-aware transport fallback active")
+            // FARM-PROFILE CURE F3: in a LAN_ONLY build the detector runs
+            // for LAN change events only (redetection, dial revival); the
+            // cellular-aware internet fallback does not exist in profile.
+            if (BuildConfig.LAN_ONLY) {
+                Timber.i("NetworkDetector started — LAN-only profile: change events only, cellular-aware fallback inactive")
+            } else {
+                Timber.i("NetworkDetector started — cellular-aware transport fallback active")
+            }
             // #469 T7: Bluetooth / Wi-Fi radio state as discovery events.
             radioStateReceiver.register(context)
 
@@ -3789,6 +3820,11 @@ open class MeshRepository(
 
     private fun updateDiscoveredPeer(key: String, info: PeerDiscoveryInfo) {
         val normalizedKey = PeerIdValidator.normalize(key)
+        // U1: this function is only called from first-hand observation paths
+        // (swarm discovery/identify, BLE identity read, inbound message), so
+        // reaching it IS live evidence. Capture the canonical key the merge
+        // settles on and publish it to liveDiscoveredKeys after the update.
+        var liveMarkKey: String? = null
         _discoveredPeers.update { current ->
             // UNIFICATION: collapse PeerID and public_key keys for the same node.
             // Look up existing entry under the input key OR the canonical pubkey hex
@@ -3858,6 +3894,7 @@ open class MeshRepository(
                 }.ifEmpty {
                     PeerIdValidator.normalize(merged.peerId.ifEmpty { normalizedKey })
                 }
+                liveMarkKey = mapKey
 
                 val withCanonical = current + (mapKey to merged)
                 // Drop any other key that resolves to the same canonical identity.
@@ -3868,6 +3905,21 @@ open class MeshRepository(
                         .ifEmpty { PeerIdValidator.canonicalKey(v.libp2pPeerId, v.publicKey) }
                     kCanon.isNotEmpty() && kCanon == mapKey
                 }
+            }
+        }
+        // U1: publish first-hand evidence under every key form the caller
+        // used, so presentation-layer membership tests hit regardless of
+        // which identifier form a given surface holds.
+        val mark = liveMarkKey
+        if (mark != null) {
+            _liveDiscoveredKeys.update { cur ->
+                val forms = mutableSetOf(
+                    mark.lowercase(),
+                    normalizedKey.lowercase(),
+                    info.peerId.trim().lowercase()
+                )
+                info.libp2pPeerId?.trim()?.takeIf { it.isNotEmpty() }?.let { forms.add(it.lowercase()) }
+                cur + forms
             }
         }
     }
@@ -4153,7 +4205,15 @@ open class MeshRepository(
                 performStartupDialSweep()
             }
 
-            Timber.i("[OK] Internet transport (Swarm) started and bridge wired; listeners=${getListeningAddresses()}")
+            // FARM-PROFILE CURE F1: name the transport truthfully — in a
+            // LAN_ONLY build this swarm is the LAN mesh transport, built
+            // LAN-scoped by the core (setLanOnlyMode); calling it the
+            // "Internet transport" is the split-brain the field log caught.
+            if (BuildConfig.LAN_ONLY) {
+                Timber.i("[OK] LAN mesh transport (Swarm) started in LAN-only profile and bridge wired; listeners=${getListeningAddresses()}")
+            } else {
+                Timber.i("[OK] Internet transport (Swarm) started and bridge wired; listeners=${getListeningAddresses()}")
+            }
             swarmBridge != null
         } catch (e: Exception) {
             if (startSwarmThrew && !hadLiveBridge) {
@@ -8353,6 +8413,25 @@ open class MeshRepository(
         // so all internal logDeliveryAttempt calls use a real message ID and never emit msg=unknown.
         val traceMessageId = traceMessageId?.takeIf { it.isNotBlank() }
             ?: "unassigned_${System.currentTimeMillis()}_${attemptContext}"
+        // U1 / FARM PROFILE: WiFi Direct is not in the LAN-only profile
+        // (TransportManager refuses to start it), so a wifi hint here is
+        // stale by construction. The router must never race a transport the
+        // active profile disables — the 2026-12-10 field session raced
+        // wifi_direct on every send. Suppress the hint at this single choke
+        // point so every caller (initial send, outbox retry, sync) inherits
+        // the gate, and log the suppression with its reason.
+        val effectiveWifiPeerId = if (com.scmessenger.android.BuildConfig.LAN_ONLY && !wifiPeerId.isNullOrBlank()) {
+            logDeliveryAttempt(
+                messageId = traceMessageId,
+                medium = "wifi-direct",
+                phase = "profile_gate",
+                outcome = "blocked",
+                detail = "ctx=$attemptContext reason=wifi_direct_not_in_lan_only_profile hint=$wifiPeerId"
+            )
+            null
+        } else {
+            wifiPeerId
+        }
         val strictBleOnly = strictBleOnlyOverride ?: strictBleOnlyValidation
         val routePeerFallback = routePeerCandidates.firstOrNull() ?: "unknown_route_${System.currentTimeMillis()}"
         if (strictBleOnly) {
@@ -8363,7 +8442,7 @@ open class MeshRepository(
                 outcome = "enabled",
                 detail = "ctx=$attemptContext route_candidates=${routePeerCandidates.size}"
             )
-            if (!wifiPeerId.isNullOrBlank()) {
+            if (!effectiveWifiPeerId.isNullOrBlank()) {
                 logDeliveryAttempt(
                     messageId = traceMessageId,
                     medium = "wifi-direct",
@@ -8458,7 +8537,7 @@ open class MeshRepository(
             smartTransportRouter!!.attemptDelivery(
                 peerId = routePeerFallback,
                 envelopeData = encryptedData,
-                wifiPeerId = if (strictBleOnly) null else wifiPeerId,
+                wifiPeerId = if (strictBleOnly) null else effectiveWifiPeerId,
                 blePeerId = effectiveBlePeerId,
                 tcpMdnsPeerId = routePeerCandidates
                     .firstOrNull { candidate ->
@@ -8683,7 +8762,7 @@ open class MeshRepository(
         } else {
             // Fallback to legacy LocalTransportFallback if router not available
             val localFallback = Companion.attemptWifiThenBleFallback(
-                wifiPeerId = if (strictBleOnly) null else wifiPeerId,
+                wifiPeerId = if (strictBleOnly) null else effectiveWifiPeerId,
                 blePeerId = effectiveBlePeerId,
                 tryWifi = { wifiId ->
                     val wifi = wifiTransportManager ?: run {
@@ -8844,10 +8923,10 @@ open class MeshRepository(
                 medium = "core",
                 phase = "direct",
                 outcome = "failed",
-                detail = "ctx=$attemptContext reason=swarm_bridge_unavailable route_fallback=$wifiPeerId ble_only=${localAcked}"
+                detail = "ctx=$attemptContext reason=swarm_bridge_unavailable route_fallback=$effectiveWifiPeerId ble_only=${localAcked}"
             )
             // Core unavailable - don't mark as delivered even if BLE succeeded
-            return DeliveryAttemptResult(acked = false, routePeerId = wifiPeerId)
+            return DeliveryAttemptResult(acked = false, routePeerId = effectiveWifiPeerId)
         }
         val sanitizedBase = routePeerCandidates
             .map { it.trim() }
@@ -11791,6 +11870,15 @@ open class MeshRepository(
         Timber.i("Racing bootstrap: network=%s, transports=%s", diagnostics.networkType,
             transportPriority.joinToString("→") { it.scheme })
 
+        // FARM-PROFILE CURE F3: in a LAN_ONLY build there is no internet
+        // transport race to run — the candidates below are LAN-filtered at
+        // the source (getBootstrapCandidateAddresses) and the transport
+        // priority is the profile's single TCP entry, so this function is
+        // a LAN candidate dial followed by the mDNS fallback.
+        if (BuildConfig.LAN_ONLY) {
+            Timber.i("Bootstrap (LAN-only profile): LAN candidates only — no internet transport race")
+        }
+
         // Reset circuit breakers on network change — but only when transitioning
         // TO a healthy network (WiFi) FROM a restrictive one (cellular).
         // Resetting on every WIFI↔CELLULAR flap destroys circuit state and
@@ -11930,7 +12018,11 @@ open class MeshRepository(
         } else {
             // Fall back to legacy bootstrap as last resort before declaring complete failure
             primeRelayBootstrapConnectionsLegacy()
-            Timber.e("mDNS fallback: no LAN peers discovered within timeout, legacy bootstrap attempted")
+            // FARM-PROFILE CURE F4 (#830 c.7610863756): no LAN peers within
+            // the timeout is a NORMAL condition on a quiet LAN (no second
+            // device present), not an error — it was the single E/ line in
+            // the owner's otherwise clean 286-line field log. Log at W.
+            Timber.w("mDNS fallback: no LAN peers discovered within timeout, legacy bootstrap attempted")
             BootstrapResult.AllRelaysFailed
         }
     }

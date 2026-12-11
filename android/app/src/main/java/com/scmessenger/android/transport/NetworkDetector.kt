@@ -490,6 +490,16 @@ class NetworkDetector @Inject constructor(
      * - Cellular: WebSocket(443) → TCP(443) → QUIC → TCP (standard ports first)
      */
     fun getTransportPriority(): List<FallbackTransport> {
+        // FARM-PROFILE CURE F3 (#830 c.7610863756): in a LAN_ONLY build
+        // there is no internet transport priority to compute — the mesh
+        // dials plain TCP on the LAN, full stop. Returning the stock
+        // priority here is what made bootstrap "race" quic->tcp->wss->ws
+        // in a build with no internet transports. Single source: every
+        // consumer (bootstrap, prime path, diagnostics report) reads the
+        // profile's one-entry priority.
+        if (com.scmessenger.android.BuildConfig.LAN_ONLY) {
+            return listOf(FallbackTransport.TCP)
+        }
         return when (_networkType.value) {
             NetworkType.WIFI, NetworkType.ETHERNET -> listOf(
                 FallbackTransport.QUIC,
@@ -564,8 +574,18 @@ class NetworkDetector @Inject constructor(
         targets: List<Pair<String, Int>>,
         timeoutMs: Long = 1500L
     ): Map<String, Boolean> = kotlinx.coroutines.coroutineScope {
+        // FARM-PROFILE CURE F2: this is the single probe choke point — in
+        // a LAN_ONLY build, targets whose host is not a LAN address are
+        // dropped here, so no caller of this probe can dial off-LAN.
+        val effectiveTargets = if (com.scmessenger.android.BuildConfig.LAN_ONLY) {
+            targets.filter { (host, _) ->
+                com.scmessenger.android.utils.LanOnlyPolicy.isLanHost(host)
+            }
+        } else {
+            targets
+        }
         val results = ConcurrentHashMap<String, Boolean>()
-        targets.map { (host, port) ->
+        effectiveTargets.map { (host, port) ->
             async(kotlinx.coroutines.Dispatchers.IO) {
                 val key = "$host:$port"
                 val reachable = try {

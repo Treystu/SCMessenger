@@ -3,7 +3,9 @@ package com.scmessenger.android.network
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import com.scmessenger.android.BuildConfig
 import com.scmessenger.android.transport.NetworkType
+import com.scmessenger.android.utils.LanOnlyPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import timber.log.Timber
@@ -61,15 +63,33 @@ class NetworkDiagnostics @Inject constructor(
         relayEndpoints: Map<String, Pair<String, Int>> = emptyMap()
     ): NetworkTestResults = withContext(Dispatchers.IO) {
         val relayConnectivity = testRelaySpecificConnectivity(relayEndpoints)
-        val results = NetworkTestResults(
-            internetConnectivity = testInternetConnectivity(),
-            dnsResolution = testDnsResolution(),
-            portReachability = testCommonPorts(),
-            relayConnectivity = relayConnectivity,
-            relayProbed = relayEndpoints.isNotEmpty(),
-            networkType = detectNetworkType(),
-            restrictions = detectNetworkRestrictions()
-        )
+        // FARM-PROFILE CURE F2 (#830 c.7610863756): in a LAN_ONLY build the
+        // internet stages do not run AT ALL — no HTTPS probe to a public
+        // host, no public DNS lookups, no port tests to 8.8.8.8. The bar is
+        // zero non-LAN dials in the farm profile, and a diagnostics probe
+        // is still a dial. The stages report as not-measured (empty maps),
+        // never as passes; the node stage below still runs, LAN-filtered.
+        val results = if (BuildConfig.LAN_ONLY) {
+            NetworkTestResults(
+                internetConnectivity = false,
+                dnsResolution = emptyMap(),
+                portReachability = emptyMap(),
+                relayConnectivity = relayConnectivity,
+                relayProbed = relayEndpoints.isNotEmpty(),
+                networkType = detectNetworkType(),
+                restrictions = detectNetworkRestrictions()
+            )
+        } else {
+            NetworkTestResults(
+                internetConnectivity = testInternetConnectivity(),
+                dnsResolution = testDnsResolution(),
+                portReachability = testCommonPorts(),
+                relayConnectivity = relayConnectivity,
+                relayProbed = relayEndpoints.isNotEmpty(),
+                networkType = detectNetworkType(),
+                restrictions = detectNetworkRestrictions()
+            )
+        }
         Timber.i("Network Diagnostics complete: internet=%b dns=%s ports=%s relay=%s type=%s",
             results.internetConnectivity,
             DiagnosticsStageSummary.describe(results.dnsResolution),
@@ -134,7 +154,15 @@ class NetworkDiagnostics @Inject constructor(
     private fun testRelaySpecificConnectivity(
         relayEndpoints: Map<String, Pair<String, Int>>
     ): Map<String, Boolean> {
-        return relayEndpoints.mapValues { (_, hostPort) ->
+        // FARM-PROFILE CURE F2: in a LAN_ONLY build a node probe target
+        // whose host is not a LAN address is not dialed at all (it is
+        // dropped from the stage, so it cannot read as a failure either).
+        val endpoints = if (BuildConfig.LAN_ONLY) {
+            relayEndpoints.filterValues { (host, _) -> LanOnlyPolicy.isLanHost(host) }
+        } else {
+            relayEndpoints
+        }
+        return endpoints.mapValues { (_, hostPort) ->
             val (host, port) = hostPort
             try {
                 val socket = Socket()
@@ -172,8 +200,10 @@ class NetworkDiagnostics @Inject constructor(
             restrictions.add("Internet not validated by OS")
         }
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-            // Heuristic: check if common relay ports are blocked on this cellular network
-            if (!isPortOpen("8.8.8.8", 9001)) {
+            // Heuristic: check if common relay ports are blocked on this cellular network.
+            // FARM-PROFILE CURE F2: never in a LAN_ONLY build — the probe
+            // dials 8.8.8.8, and the farm profile permits zero non-LAN dials.
+            if (!BuildConfig.LAN_ONLY && !isPortOpen("8.8.8.8", 9001)) {
                 restrictions.add("Cellular network likely blocking non-standard ports")
             }
         }

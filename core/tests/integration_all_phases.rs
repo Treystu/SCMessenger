@@ -47,6 +47,7 @@ async fn test_all_six_phases_integrated() {
         enable_ipv4: true,
         enable_ipv6: false,
         preferred_port: None,
+        lan_only: false,
     };
 
     // Start Alice with multi-port
@@ -277,6 +278,7 @@ async fn test_message_retry_on_failure() {
         enable_ipv4: true,
         enable_ipv6: false,
         preferred_port: None,
+        lan_only: false,
     };
 
     let (alice_event_tx, _alice_event_rx) = mpsc::channel(100);
@@ -364,6 +366,7 @@ async fn test_relay_protocol() {
         enable_ipv4: true,
         enable_ipv6: false,
         preferred_port: None,
+        lan_only: false,
     };
 
     // Start all three nodes
