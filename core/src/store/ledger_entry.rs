@@ -3781,6 +3781,44 @@ rx_history",
     }
 
     #[test]
+    fn stale_dead_entry_excluded_after_restart_reload() {
+        // P2-5 (four-pass plan, #831 c.7666278422): the decay verdict must
+        // survive the restart leg — persisted to disk, manager dropped, a
+        // NEW manager constructed on the same path and load()ed, exactly
+        // the app-restart shape no field ledger has exercised yet. The
+        // exclusion is a pure function of the persisted entry state, so
+        // the reloaded manager must reach the identical verdict.
+        let dir = repo_tmpdir();
+        let path = dir.path().to_string_lossy().to_string();
+        let live_addr = "/ip4/192.168.0.141/tcp/9001";
+        let dead_addr = "/ip4/192.168.0.130/tcp/9001";
+        {
+            let mgr = LedgerManager::new(path.clone());
+            mgr.record_connection(live_addr.to_string(), peer());
+            mgr.record_connection(dead_addr.to_string(), peer());
+            make_stale_dead(&mgr, dead_addr);
+            mgr.save().expect("ledger must persist before restart");
+        } // manager dropped — the restart boundary
+
+        let mgr = LedgerManager::new(path);
+        mgr.load().expect("ledger must reload after restart");
+        let dialable = mgr.dialable_addresses();
+        assert_eq!(
+            dialable.len(),
+            1,
+            "stale-dead entry must stay excluded after a restart reload"
+        );
+        assert_eq!(dialable[0].multiaddr, live_addr);
+        let preferred = mgr.get_preferred_relays(8);
+        assert_eq!(
+            preferred.len(),
+            1,
+            "stale-dead entry must stay out of the preferred set after restart"
+        );
+        assert_eq!(preferred[0].multiaddr, live_addr);
+    }
+
+    #[test]
     fn stale_dead_entry_retained_as_last_resort() {
         let (_dir, mgr) = manager();
         let dead_addr = "/ip4/192.168.0.130/tcp/9001";

@@ -1779,6 +1779,24 @@ open class MeshRepository(
                     "service_profile lan_only=${BuildConfig.LAN_ONLY} " +
                     "version=${BuildConfig.VERSION_NAME} git=${BuildConfig.SCM_GIT_HASH}"
                 )
+                // P2-11 (four-pass plan, #831 c.7666278422): positive
+                // confirmation of the profile's disables, stated on the
+                // record at every service creation — a field-log reader
+                // must never have to infer a disabled component from the
+                // ABSENCE of its lines (the Dec 11/12 reads burned hours
+                // on exactly that inference for relay/autonat/dcutr/
+                // bootstrap/internet transports).
+                if (BuildConfig.LAN_ONLY) {
+                    Timber.i(
+                        "transport_profile profile=lan_only " +
+                        "disabled_by_profile=relay,autonat,dcutr,hole_punch," +
+                        "public_bootstrap,quic,wss,ws_internet,wifi_direct_race," +
+                        "external_ip_tests " +
+                        "enabled=lan_tcp_preferred_port,mdns_nsd,ble"
+                    )
+                } else {
+                    Timber.i("transport_profile profile=full")
+                }
             }
 
             // 1. Start the Rust Core service
