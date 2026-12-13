@@ -1,8 +1,9 @@
 # FILE_HASHES - SCMessenger LAN-only clone, evidence branch evidence/lanonly-farm-2026-12-10
 # Base (upstream main): 196c3f9b1b96ae632a7c40b38182b8d866700e69
-# Head: fe5eb73 (farm-profile unification round, F1-F5 + U1)
-# Chain: 196c3f9 -> db9857f -> 23a74b0 -> fe5eb73
+# Head: 18f37a9 (four-pass execution: Pass 1 cures b16e4a2, Pass 2 closures 7831b0c, Pass 3 version ff40023, Pass 4 Lean 18f37a9)
+# Chain: 196c3f9 -> db9857f -> 23a74b0 -> fe5eb73 -> 5d89448 -> b16e4a2 -> 7831b0c -> ff40023 -> 18f37a9
 # Format: sha256  path   (content at head; delta vs base, deletions listed at end)
+# Delta: 106 files, 0 deletions. This manifest file (FILE_HASHES.txt) is itself in the delta and is excluded from the hashed entries below (self-reference); 105 hashed entries.
 d516517d8b0c1464625bb3172eb51b9919f2ca6aceaac976f0981267cb351b20  Cargo.lock
 134881431ca6a0c1cf4e22fe6361e67e22e30b817e049f33d874a5aa48e3e62b  android/app/build.gradle
 95188a056cf6ea8e076ee934b33b6c140ad7a438db4ff8cd8b5232cb7995e8bf  android/app/src/androidTest/java/com/scmessenger/android/service/VpnServiceIntentInstrumentedTest.kt
@@ -11,8 +12,10 @@ d516517d8b0c1464625bb3172eb51b9919f2ca6aceaac976f0981267cb351b20  Cargo.lock
 46c73f5bfb8f1ed4877af172101dd5eaa0fd6c3f5d3c57f7838b8a4b5092446a  android/app/src/lanonly/res/xml/network_security_config.xml
 1f6ac82aa7245d9c6b25e1888ff038a4feb780f5e5998f928509298ea424e8f3  android/app/src/main/java/com/scmessenger/android/data/CanonicalNodeGate.kt
 bb31d21d2cd11357384b39c0ae72979a118e3eecf7c4aa6d31bb1eaf21040f50  android/app/src/main/java/com/scmessenger/android/data/GhostIdentityGate.kt
-b4e5090cca0f4f300ac5ea8b7b078cfc19a6727a0b4178cae37dbb329eccc56f  android/app/src/main/java/com/scmessenger/android/data/MeshRepository.kt
-9188f7c210518ede825f2b9cf7c4345e50afc08e24c7819dc4d9951be3ab1682  android/app/src/main/java/com/scmessenger/android/network/NetworkDiagnostics.kt
+24ea2668d30ef5516f7ab7b723ac6f8fb7ad54948efa7f22e33188b96922e15f  android/app/src/main/java/com/scmessenger/android/data/MeshRepository.kt
+4c09385d6707d73f5c8880e146969074d4cf568afc5803e002fa9ce19a64abb0  android/app/src/main/java/com/scmessenger/android/data/MessageStateBook.kt
+1cf5d402a1825cbdbb0c7d445e8e38ecd0e40bbd6e7af61aa24fc7c4cf16fea5  android/app/src/main/java/com/scmessenger/android/data/ReceiptClassifier.kt
+9946cae41a19408f4eb9fa8f0d8bf84e71b95352a844342e5aa0c852e2101bc9  android/app/src/main/java/com/scmessenger/android/network/NetworkDiagnostics.kt
 52a8197fdd50aa8e9d66f3e158d62fd93a5027aeb6332f7bd43136f66b6349c4  android/app/src/main/java/com/scmessenger/android/network/NetworkTypeDetector.kt
 59cac1cac165246bd5596c8f812b88e7821323f83044638ba3a317aaac99c309  android/app/src/main/java/com/scmessenger/android/service/AndroidPlatformBridge.kt
 a1621023a4a3240436371f9c754841c32f44b1c8283e622243c6b1d47aa769bb  android/app/src/main/java/com/scmessenger/android/service/MeshVpnService.kt
@@ -23,27 +26,29 @@ de8c081561a17a53d5029805cd306181f486181d4bcf5de842e1f8b9ad832dbb  android/app/sr
 9c989ea13599514fc035b2e2af791328df151d94dffdd5a1e32914e1a63ec491  android/app/src/main/java/com/scmessenger/android/transport/TransportManager.kt
 a5be2d473cdd1d739efe7d8fe1a793e0163f15d09cd92bb2ef7fb85ab6b71dff  android/app/src/main/java/com/scmessenger/android/transport/TransportStatusMonitor.kt
 9a1e15b93036fb5801154f175c1c3e857b5340cbcee7d81deeff1af2aa1fe0f2  android/app/src/main/java/com/scmessenger/android/transport/WifiAwareTransport.kt
+6ad8cdc48a051784ab3bc9e3b977620d2142dbca7c6139874dce8c79b4dd41b8  android/app/src/main/java/com/scmessenger/android/transport/ble/BleAdvertiser.kt
+ef93f43665f376a5b35003b93e8840fdd658b3d5607b4c4125d31479b4cf5a03  android/app/src/main/java/com/scmessenger/android/transport/ble/BleFailurePolicy.kt
 454da75a764124e8c1c76ffa94f5b989f92aae7b32b27592d2069222fa87e1f2  android/app/src/main/java/com/scmessenger/android/transport/ble/BleL2capManager.kt
-3a4f91755a0348849ebb28d93cc17340245173523c6d49ea056a0baa6bdc53e2  android/app/src/main/java/com/scmessenger/android/transport/ble/BleScanner.kt
+1306ba9bbe54cf11d003bfe7c9114b9571aff6f33a03a34c01693f0b1649e039  android/app/src/main/java/com/scmessenger/android/transport/ble/BleScanner.kt
 a7c031dbb8904402a8d1fda10d0589c40ac26c7a0d036c24d45fd8a77fa2534b  android/app/src/main/java/com/scmessenger/android/ui/dialogs/ApkShareDialog.kt
 e5bad6a7e86de62db15dc7dc34d8b2ad57263c61a85ffacebc4a071f5900813d  android/app/src/main/java/com/scmessenger/android/ui/join/JoinMeshScreen.kt
 2bc7999b62d67aaec606c5be443974e65bb4c215a5b63b159861d112e59ea116  android/app/src/main/java/com/scmessenger/android/ui/screens/ChatScreen.kt
 85784eb9040bfcecc56e49237124cdd2fc6a6c9ae09b01b3037e1733ea084ed8  android/app/src/main/java/com/scmessenger/android/ui/screens/ConversationsScreen.kt
-4dd6b36b24c3b85d375119a1ccd6203001ec87d51ee59732931e03a6eb4cb262  android/app/src/main/java/com/scmessenger/android/ui/screens/DiagnosticsScreen.kt
+6ac6b774987d4aa5e865d1ea0a5b4199d094da58a4cc58b6c7b3635b59e5be7c  android/app/src/main/java/com/scmessenger/android/ui/screens/DiagnosticsScreen.kt
 22056dff5c8388172c54c6a201e691681cf8b24fb943f07b7e6193af689af4ed  android/app/src/main/java/com/scmessenger/android/ui/screens/RequestsInboxScreen.kt
 179c5c405033b9b45c374d761c0a51832076c94678b6c656395ac1fdb19d961b  android/app/src/main/java/com/scmessenger/android/ui/screens/SettingsScreen.kt
 19e69a282ac047019bf37c99f6ebd3756596645424f094b75573385a05d12c85  android/app/src/main/java/com/scmessenger/android/ui/settings/MeshSettingsScreen.kt
 f2f756b6282eae16a0c69dbc847a5fb0b73a7bd5e9959c540bd26adcda7ba9f5  android/app/src/main/java/com/scmessenger/android/ui/settings/PowerSettingsScreen.kt
 8c9dabdc1d13e876af0cca0bbfad5609fb4af4b1e6443362175dab7ff81082a2  android/app/src/main/java/com/scmessenger/android/ui/viewmodels/ChatViewModel.kt
-e3a784159722bac59d0297088ca22423f65e04b4f9a99433b6250a44562d831d  android/app/src/main/java/com/scmessenger/android/ui/viewmodels/ConversationsViewModel.kt
+c9c3d6f788a6abc377402e7e33385bc9e741141164dd2a486bb0f9e5da340367  android/app/src/main/java/com/scmessenger/android/ui/viewmodels/ConversationsViewModel.kt
 6095a68953d5799b5e8431fe4f5acfbd2aead445d558bf74162dc14c32ae1847  android/app/src/main/java/com/scmessenger/android/ui/viewmodels/DashboardViewModel.kt
 b0846c20de616d5794d428ccbab089159d825de8cf06f0bf0c87a6097cfc8674  android/app/src/main/java/com/scmessenger/android/ui/viewmodels/MainViewModel.kt
-062cca659676bf5347d2344034e5a5e0d7a764cb46474528ac0c18ad874f9f3f  android/app/src/main/java/com/scmessenger/android/ui/viewmodels/SettingsViewModel.kt
+6937a3f0c728c248a33fb1268f8c2e9f778a77d65f4c3af4f245bd56b8164556  android/app/src/main/java/com/scmessenger/android/ui/viewmodels/SettingsViewModel.kt
 17fa48f4403086ea538564285a74af3f50a8a6c563e43ba84af60b29a642fe22  android/app/src/main/java/com/scmessenger/android/utils/ApkInstallFlow.kt
 9a9cefa3b5efb18a88e33490c3b9b381c92026fc1343154ec34912ec911ef86f  android/app/src/main/java/com/scmessenger/android/utils/ApkShareManager.kt
 851669c8cf271e4d36549f702de269bbda912a2c899f130be3f6c12fee65b088  android/app/src/main/java/com/scmessenger/android/utils/ContactDisplayName.kt
 a19e2022e38a9b90ab0ec741732e203bd237ca516151b663bea2434b8d2cf212  android/app/src/main/java/com/scmessenger/android/utils/ConversationStats.kt
-ba85a1f293e42fdc2fdeea06a5a645a2ec33c7e04eaacf0eb9f53ab52bd1488c  android/app/src/main/java/com/scmessenger/android/utils/DiagnosticsShareController.kt
+daa4a21ac3d42c393a92ed698c27346c0b45e5b57e36822b51374df5fa4ab03b  android/app/src/main/java/com/scmessenger/android/utils/DiagnosticsShareController.kt
 711614c389dde195bbd6c8fe1d92c64059577b64a9879db47730cc7133508688  android/app/src/main/java/com/scmessenger/android/utils/InstallPayload.kt
 cdf88c4cc6bfdfda5768c90631d9f8c84d3e4d410c4f109837ddf322722db6b9  android/app/src/main/java/com/scmessenger/android/utils/LanOnlyPolicy.kt
 c89391d9d4a0a5ebc2ab8f220d0edcccbddcfa38482f9e865a45f50bda600298  android/app/src/main/java/com/scmessenger/android/utils/LogDeduper.kt
@@ -52,15 +57,21 @@ fbb52a9ab2a15d051036d0aa09d0ce69220e9f5e945e82a2fe90dad6a7544f31  android/app/sr
 372673fe4cbc4ec9f70f5d96209e6e752952fcd10d2e223e6c12c850398e4640  android/app/src/test/java/com/scmessenger/android/data/CanonicalNodeGateTest.kt
 607b966b17c7959c271f622e2f51c9b3993bb0aa0fe0367a3e5ff383d14df4db  android/app/src/test/java/com/scmessenger/android/data/DiscoveryDialPathTest.kt
 ae023b83261e1cce23e54113afde2cc091886201619ed9aff2e018100efe2e44  android/app/src/test/java/com/scmessenger/android/data/GhostIdentityGateTest.kt
+de3614ae1bd9552b1376d3bec14db0eec8fe94dd0cd35e1ea92a892c8aba4b12  android/app/src/test/java/com/scmessenger/android/data/MessageStateBookTest.kt
+e0722a80a3e00e63ba42fd790ecea5d02aea52db2ce43d37ad2b90c6f923692e  android/app/src/test/java/com/scmessenger/android/data/ReceiptClassifierTest.kt
 bd4689c87302ae8d3fb396fdb01373d975c3cb1138fcaaa28a392ae0b0823650  android/app/src/test/java/com/scmessenger/android/network/FarmProfileDiagnosticsTest.kt
 7a924d4eab63a83dd360e543a75cba4f1f6bfa3005b5dc5e0fd1025ce77e4327  android/app/src/test/java/com/scmessenger/android/service/PerformanceMonitorAnrWriteTest.kt
 08dc0b8110f8c05ce76a1103650a0e0af3a08c51d996120811e2af8415201873  android/app/src/test/java/com/scmessenger/android/service/WifiAwareCreateDataPathTest.kt
 56b08bc502bcf61b53a895b5030125dd9bb55afac517e863e95b50b7059fb731  android/app/src/test/java/com/scmessenger/android/test/DiagnosticsBundleExportTest.kt
 d19f8ce3e20796ec7af7bc59f516a0a3eb18c5dde32d90ea551862e87f64eb6c  android/app/src/test/java/com/scmessenger/android/test/DiagnosticsBundleProofTest.kt
+6bdce63a4ac04a87f82291db808d1aa2df8f072da8ad4094e2c1024dfbbe2ade  android/app/src/test/java/com/scmessenger/android/test/OutboxRetentionFixtureTest.kt
 0a8572510a38e9b55ce47d91a83245af4bdf6d849bee0b5f6b431d157b0bcaa0  android/app/src/test/java/com/scmessenger/android/transport/FarmProfileTransportTest.kt
 7e09298b2a635d48fadde1ec730baadab4ef964667b1322678b77732e1271433  android/app/src/test/java/com/scmessenger/android/transport/RedetectionGateTest.kt
+0feadd5270f313d38505f44fa67b01061220cc0daea35b03c1f1c13ae3fe11e7  android/app/src/test/java/com/scmessenger/android/transport/ble/BleFailurePolicyTest.kt
+a40e6adb211a8215c586504feb6cfc4e3512c9498b23768f682ed9a68c871b3f  android/app/src/test/java/com/scmessenger/android/transport/ble/BleScanFailureBehaviorTest.kt
 d55aa9a01d32209491bb56cf36d6a0d2d3c16bd660cf0f099a0c300a85ad941f  android/app/src/test/java/com/scmessenger/android/transport/ble/BleScannerTest.kt
 d0d8f114372fdd0530f8e1f9e1e66413027c6a517ef3b7386ba8d582c15ab04c  android/app/src/test/java/com/scmessenger/android/ui/viewmodels/ConversationsViewModelTest.kt
+bb8d9d4918a7cdd3a7f79c25a199b42fe626590a4098c51c66d89e9228db1d77  android/app/src/test/java/com/scmessenger/android/ui/viewmodels/DiagnosticsBundleAttributionTest.kt
 a0370b6bebf68f6364c1165fadc57a7f016589094c6aa6506cb0d54dee2c478b  android/app/src/test/java/com/scmessenger/android/ui/viewmodels/SendMessageFromUiTest.kt
 e90c5624e3cefcc246bd025584f61c25639c4d16e35059521092d9695f3bb011  android/app/src/test/java/com/scmessenger/android/utils/ApkInstallFlowTest.kt
 402d82142d3d53f84e522346536f04b486e114ccbb2ffd78d3be5eca4d66ecb8  android/app/src/test/java/com/scmessenger/android/utils/ContactDisplayNameTest.kt
@@ -68,17 +79,34 @@ e90c5624e3cefcc246bd025584f61c25639c4d16e35059521092d9695f3bb011  android/app/sr
 631335fa798d679acc834bb1d95be6ac673b22fd0508028cd83f9c7f4f3f0b9f  android/app/src/test/java/com/scmessenger/android/utils/FieldCureTest.kt
 24f64bb691c4d046ea6ae680ca6f42d8f1e617b17b68c8fd0a344c07c11b7c09  android/app/src/test/java/com/scmessenger/android/utils/InstallPayloadTest.kt
 74b8ff5859d196a0f422f969a7f994305efac069f82c0d92e57c3f2baa589c86  android/app/src/test/java/com/scmessenger/android/utils/LogDeduperTest.kt
+3f450d693348c3cc10664d811e1819cb6def7ec42900fec3f653cd7fa0e7cb58  android/build.gradle
 4c1e81d7fa770a34f49cc79a9a98b9b7b72cca11fa23455890b0377ef212567d  android/gradle.properties
 8e3d9165969a343f3c392e05cdee9855b2530f90e69bc348143a7c647c49f699  core/src/mobile_bridge.rs
-995dc0042f267f40fccdeec6b5e3b5f10d26372242bb25f6f78356690064500b  core/src/store/ledger_entry.rs
+4f29007b4a9b79e55edd7a9da7a6d59e9c6ef4c5e8ce6a63c5f100adfbf2fd91  core/src/store/ledger_entry.rs
 1c81fbd3abaad0b2e8beb357e0622155aeb409d562755b0b2889d110a85af7ac  core/src/transport/multiport.rs
 e061a0992ee8c141a4f5c1e42fd4c6561ec427fe53d8ec3b5781e78d6b3d67db  core/src/transport/swarm.rs
 b4688819185db41e29d88041cdd4c66b5f336685213b3219e1fcee3254151dbb  core/tests/integration_all_phases.rs
 b2aebd217701ee8a587a6212370174791bbc616b8728a9b4fb8c217477db9095  core/tests/test_multiport.rs
 1e13681272bd288a156332e7a9df03dc3680663db7699d6069be1204b71086ac  docs/historical/GEMINI_ORCHESTRATOR_RUNBOOK.md
+fde850d24186b6e99c8c0debd641fb3ab85198b109eb66f71a1fea02bd6ea1b3  proofs/.gitignore
+3c528aff79ba4f5055eac13ce1e63f2db80cd0bf01ea7682572d39fa0738c9a4  proofs/AxiomAudit.lean
+696f6ed55ee51e12c3af00058035c239917ea60bd38e5a6ef51ea7fb4fff4673  proofs/BINDINGS.md
+db9d4ba32d86cb71e5f2eb078588f1c3b8652820b13083950c65fef8baab8fca  proofs/Proofs.lean
+2a37bf33ed0652f44c02942995e1700cc18823d9cad2261ad0e554b43712c548  proofs/Proofs/V1MessageState.lean
+019c96ae4e905c914b088f26c45c31621ffde5b38fdf617600df04cb3d0973c9  proofs/Proofs/V2OutboxRetention.lean
+95a23fb7a79987428041f7c3c052902d05e5cb5c4c33fbc6f99f892ce39cb4ba  proofs/Proofs/V3CanonicalIdentity.lean
+a10a8bc11bfb7dbb212c7399930b83d9e2d3dbf4b06212be555d9875cf0a4e43  proofs/Proofs/V4DialPolicy.lean
+f848176e54d3bcc9fea881f3d77c9c39b3fdea861e92d89ee45c54799b484d74  proofs/Proofs/V5EncryptionUsage.lean
+844935ba21135998bc391bae9f92f1b2678c0a7303beb8ef587c9535a138bdc7  proofs/Proofs/V6ExportCompleteness.lean
+8344e753bf4f6574278e409e222ac31ed7108edc14c3adc4b119d387b0a822be  proofs/Proofs/V7ListenerScope.lean
+f6669f11f7a49703ccab87a85a4507a402c5163d2e5cb452e6651ad3710ecd0b  proofs/lake-manifest.json
+ed99645880c6ab5003472fb2367a36d18146ab989a199ec42cbb50bffe37ab90  proofs/lakefile.lean
+582a63f8f9c5128067b688778c1051cf1464c3ca9d57b9325025c051c29b774a  proofs/lean-toolchain
+d3daef7b847cd63122829caf8ef2e36912391065d4d8a5cea217a32be7a302ce  proofs/lean_ci.sh
 08c412b14bf4a1a2ae416ee5f44d2b22ac972a8a54bccdc322b01c780cfe79dc  scripts/qwen_mdns_worker.py
 b04f9810bb5cef7bb3e255e7c65ac3d4e047c316bdf5a3be38238d141c794712  scripts/qwen_p1_05_worker.py
 f2d4eeea8b7d031686619d41c4d98dd3d5738f983421bb93eea48dbc66880476  scripts/qwen_p1_11_worker.py
 609eaf84824aea7b5d83dfb743624f230e86aab8505429e6b9f32098a501e6cc  scripts/qwen_p1_13_docs_worker.py
 b0c187bea93cae14e0346c861b9cce4006726da45f2261e8d4387987b0ffc4a9  scripts/qwen_p1_13_worker.py
 33d6dd71c5707f85df496a37755b59560e58a1ee7c16af3a3305e9ee7ab635fd  scripts/run_local_micro.ps1
+# Deletions vs base: none
