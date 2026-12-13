@@ -72,42 +72,54 @@ class BleAdvertiser(private val context: Context) {
      * Logs the error and schedules an exponential backoff retry.
      */
     fun onStartFailure(errorCode: Int) {
-        Timber.e("BLE Advertising failed with error: $errorCode")
-        isAdvertising = false
-
-        // ANR FIX: Implement exponential backoff for advertising failures
-        advertiseFailureCount++
-        val backoffMs = minOf(1000L * (1L shl advertiseFailureCount), 30000L) // Cap at 30s
-
-        when (errorCode) {
-            AdvertiseCallback.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> {
-                Timber.w("BLE advertising failed: Too many advertisers, will retry in ${backoffMs}ms")
-            }
-            AdvertiseCallback.ADVERTISE_FAILED_ALREADY_STARTED -> {
-                Timber.w("BLE advertising failed: Already started, stopping first")
-                stopAdvertising()
+        // FOUR-PASS PLAN Pass 1 (P1-10): disposition by BleFailurePolicy.
+        // The pre-cure handler logged every failure at ERROR, treated
+        // FEATURE_UNSUPPORTED as a permanent device fact (the 2026-12-12
+        // field log shows it arriving in a burst after hours of
+        // successful starts with identical settings — a wedged stack
+        // state), and on ALREADY_STARTED stopped advertising and never
+        // restarted it. Every branch below has a defined recovery or
+        // fallback, so the level is warning throughout; the failure
+        // count and the retry state carry the signal.
+        when (BleFailurePolicy.advertiseAction(errorCode)) {
+            BleFailurePolicy.AdvertiseAction.TREAT_AS_RUNNING -> {
+                // An advertisement is already in effect — the desired
+                // state. Do not stop it (the pre-cure code did, and
+                // nothing restarted it).
+                Timber.w(
+                    "BLE Advertising start raced an already-running advertisement " +
+                        "(error $errorCode); advertising continues"
+                )
+                isAdvertising = true
+                advertiseFailureCount = 0
                 return
             }
-            AdvertiseCallback.ADVERTISE_FAILED_DATA_TOO_LARGE -> {
+            BleFailurePolicy.AdvertiseAction.FALLBACK_NO_RETRY -> {
                 Timber.w("BLE advertising failed: Data too large, falling back to GATT-only mode")
-                return // Don't retry for data size errors
+                isAdvertising = false
+                return // Don't retry for data size errors; GATT carries it
             }
-            AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED -> {
-                Timber.w("BLE advertising failed: Feature unsupported on this device")
-                return // Don't retry for unsupported features
-            }
-            else -> {
-                Timber.w("BLE advertising failed: Error $errorCode, will retry in ${backoffMs}ms")
+            BleFailurePolicy.AdvertiseAction.RETRY_WITH_BACKOFF -> {
+                isAdvertising = false
+                // ANR FIX: exponential backoff for advertising failures
+                advertiseFailureCount++
+                val backoffMs = minOf(1000L * (1L shl advertiseFailureCount), 30000L) // Cap at 30s
+                Timber.w("BLE Advertising failed with error: $errorCode; will retry in ${backoffMs}ms")
+
+                // Schedule retry after backoff delay
+                handler.postDelayed({
+                    if (!isAdvertising && advertiseFailureCount <= 5) { // Max 5 retries
+                        Timber.d("Retrying BLE advertising (attempt ${advertiseFailureCount + 1})")
+                        startAdvertising()
+                    } else if (!isAdvertising) {
+                        Timber.w(
+                            "BLE Advertising retry budget exhausted after " +
+                                "$advertiseFailureCount failures; advertising stays down until the next start trigger"
+                        )
+                    }
+                }, backoffMs)
             }
         }
-
-        // Schedule retry after backoff delay
-        handler.postDelayed({
-            if (!isAdvertising && advertiseFailureCount <= 5) { // Max 5 retries
-                Timber.d("Retrying BLE advertising (attempt ${advertiseFailureCount + 1})")
-                startAdvertising()
-            }
-        }, backoffMs)
     }
 
     /**

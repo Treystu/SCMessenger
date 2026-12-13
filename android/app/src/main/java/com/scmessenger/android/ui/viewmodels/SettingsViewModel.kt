@@ -773,9 +773,12 @@ class SettingsViewModel @Inject constructor(
         return meshRepository.exportDiagnosticsAsync()
     }
 
-    fun getDiagnosticsLogPath(): String {
-        return meshRepository.getDiagnosticsLogPath()
-    }
+    // FOUR-PASS PLAN P1-8: the former getDiagnosticsLogPath() wrapper
+    // here lost its only caller when the share stopped attaching the
+    // raw log file (the bundle is the single export artifact). Removed
+    // as verified zero-caller dead code (grep over the full source tree
+    // at removal time); MeshRepository.getDiagnosticsLogPath() remains
+    // in use by the repository itself.
 
     /**
      * ANR FIX (P0_ANDROID_017): Get diagnostics logs asynchronously.
@@ -814,11 +817,10 @@ class SettingsViewModel @Inject constructor(
     sealed class DiagnosticsBundleResult {
         /**
          * A real bundle, assembled from live repository data. Safe to share.
-         * [logFilePath] is the raw diagnostics log file itself, attached
-         * alongside the bundle text by the share path so the recipient gets
-         * the complete log byte-for-byte as well as embedded in the bundle.
+         * FOUR-PASS PLAN P1-8: the bundle is the ONLY export artifact —
+         * it embeds the complete log, so no second file rides alongside.
          */
-        data class Ready(val bundleText: String, val logFilePath: String) : DiagnosticsBundleResult()
+        data class Ready(val bundleText: String) : DiagnosticsBundleResult()
 
         /** No bundle was produced. [reason] is shown to the user as-is. */
         data class Blocked(val reason: String) : DiagnosticsBundleResult()
@@ -893,9 +895,14 @@ class SettingsViewModel @Inject constructor(
                     pendingOutboxCount = pendingOutboxCount,
                     diagnosticsJson = diagnosticsJson,
                     completeLogs = completeLogs.text,
-                    logLineCount = completeLogs.lineCount
-                ),
-                logFilePath = meshRepository.getDiagnosticsLogPath()
+                    logLineCount = completeLogs.lineCount,
+                    // FIELD-RCA3 CURE D3: stamp the producing build.
+                    appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    gitHash = BuildConfig.SCM_GIT_HASH,
+                    buildTime = BuildConfig.SCM_BUILD_TIME,
+                    lanOnly = BuildConfig.LAN_ONLY,
+                    unmatchedCoreReceipts = meshRepository.getUnmatchedCoreReceiptCount()
+                )
             )
         }
     }
@@ -1269,7 +1276,12 @@ internal fun assembleDiagnosticsBundle(
     pendingOutboxCount: Int,
     diagnosticsJson: String,
     completeLogs: String,
-    logLineCount: Int
+    logLineCount: Int,
+    appVersion: String = "unknown",
+    gitHash: String = "unknown",
+    buildTime: String = "unknown",
+    lanOnly: Boolean = false,
+    unmatchedCoreReceipts: Int = 0
 ): String {
     val generatedAt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", java.util.Locale.US)
         .format(java.util.Date(generatedAtEpochMs))
@@ -1280,9 +1292,27 @@ internal fun assembleDiagnosticsBundle(
         appendLine("SCMessenger Diagnostics Bundle")
         appendLine("Generated: $generatedAt")
         appendLine("Discovery mode: ${discoveryMode.name}")
+        // FIELD-RCA3 CURE D3 (#830 c.7635824026): build attribution. The
+        // 2026-12-11 field log was read for a full day as the newest
+        // build's log while the phone was still running the previous
+        // build — nothing in the export identified which build produced
+        // it. Every bundle now stamps its own build, so a field read can
+        // attribute its evidence from the bundle alone.
+        appendLine("App version: $appVersion")
+        appendLine("Git hash: $gitHash")
+        // FOUR-PASS PLAN V6 clause (P1-12): build_time is a header field
+        // in its own right — the 2026-12-12 field export could not be
+        // attributed to any build from its own contents, and an
+        // unattributable export is an incomplete export.
+        appendLine("Build time: $buildTime")
+        appendLine("LAN-only profile: $lanOnly")
         appendLine()
         appendLine("== Pending Outbox ==")
         appendLine("pending_outbox=$pendingOutboxCount")
+        // FIELD-RCA3 CURE D1: receipts the core authorized but that
+        // matched no local record (counted, honestly recorded as
+        // delivered — see ReceiptClassifier).
+        appendLine("unmatched_core_receipts=$unmatchedCoreReceipts")
         appendLine()
         appendLine("== Core Diagnostics JSON ==")
         appendLine(diagnosticsJson)

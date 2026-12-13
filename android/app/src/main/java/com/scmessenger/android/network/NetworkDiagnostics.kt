@@ -103,6 +103,12 @@ class NetworkDiagnostics @Inject constructor(
     }
 
     private fun testInternetConnectivity(): Boolean {
+        // FIELD-RCA3 CURE D4 (#830 c.7635824026): stage-level refusal.
+        // The entry gate in testNetworkConnectivity already skips this
+        // stage in LAN_ONLY builds; the stage itself now also refuses,
+        // so no future caller or entry refactor can re-arm an off-LAN
+        // dial from here. Reports not-measured (false), never a pass.
+        if (BuildConfig.LAN_ONLY) return false
         return try {
             val url = URL("https://www.google.com")
             val connection = url.openConnection() as HttpURLConnection
@@ -120,6 +126,9 @@ class NetworkDiagnostics @Inject constructor(
     }
 
     private fun testDnsResolution(): Map<String, Boolean> {
+        // FIELD-RCA3 CURE D4: stage-level LAN_ONLY refusal (see
+        // testInternetConnectivity). Not-measured = empty map.
+        if (BuildConfig.LAN_ONLY) return emptyMap()
         val domains = listOf(
             "google.com",
             "cloudflare.com",
@@ -137,6 +146,12 @@ class NetworkDiagnostics @Inject constructor(
     }
 
     private fun testCommonPorts(): Map<Int, Boolean> {
+        // FIELD-RCA3 CURE D4: stage-level LAN_ONLY refusal (see
+        // testInternetConnectivity). This stage dials 8.8.8.8; the one
+        // firing in the 2026-12-11 field log came through the export
+        // path on the previous build, whose only gate was at the entry.
+        // Not-measured = empty map.
+        if (BuildConfig.LAN_ONLY) return emptyMap()
         val ports = listOf(80, 443, 9001, 9010)
         return ports.associateWith { port ->
             try {

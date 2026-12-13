@@ -212,6 +212,13 @@ class ConversationsViewModel @Inject constructor(
 
                 Timber.i("Message sent to $normalizedPeerId")
                 true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // FIELD-RCA3 CURE D2 (#830 c.7635824026): a cancelled send
+                // (this ViewModel's scope died mid-flight) is not a send
+                // failure and must not surface as a user-facing error;
+                // the repository has already retained the message in the
+                // pending outbox for retry. Propagate the cancellation.
+                throw e
             } catch (e: Exception) {
                 _error.value = "Failed to send message: ${e.message}"
                 Timber.e(e, "Failed to send message")

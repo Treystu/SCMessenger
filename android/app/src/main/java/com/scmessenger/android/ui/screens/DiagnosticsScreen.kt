@@ -83,13 +83,12 @@ fun DiagnosticsScreen(
                     // resolution run on IO inside the controller; failures
                     // come back as a result value instead of an uncaught
                     // IllegalArgumentException on the main thread.
-                    // FIELD-LOG CURE L1: the raw diagnostics log file rides
-                    // alongside the bundle so the complete log reaches the
-                    // recipient byte-for-byte.
+                    // FOUR-PASS PLAN P1-8: the bundle is the single
+                    // export artifact (it embeds the complete log); no
+                    // duplicate standalone log file is attached.
                     when (val result = DiagnosticsShareController.shareDiagnosticsBundle(
                         context,
-                        bundleResult.bundleText,
-                        java.io.File(bundleResult.logFilePath)
+                        bundleResult.bundleText
                     )) {
                         is DiagnosticsShareController.DiagnosticsShareResult.Started ->
                             shareError = null

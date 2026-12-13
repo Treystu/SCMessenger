@@ -197,38 +197,41 @@ class BleScanner(
             else -> "UNKNOWN_ERROR_$errorCode"
         }
 
-        Timber.e("BLE Scan failed with error code: $errorCode ($errorDescription)")
-        scanFailures.incrementAndGet()
-        isScanning = false
-
-        // Notify transport manager of BLE failure for graceful degradation
-        onScanFailure?.invoke()
-
-        // Schedule retry with exponential backoff for recoverable errors
-        when (errorCode) {
-            ScanCallback.SCAN_FAILED_ALREADY_STARTED -> {
-                Timber.w("BLE scan already started; stopping existing scan before retry")
-                scope.launch {
-                    try {
-                        stopScanning()
-                        delay(500)
-                        startScanning()
-                    } catch (e: Exception) {
-                        Timber.e(e, "Failed to restart BLE scan after already-started error")
-                    }
-                }
+        // FOUR-PASS PLAN Pass 1 (P1-10): disposition by BleFailurePolicy.
+        // The pre-cure handler treated every code identically — ERROR
+        // log, degradation notification, stop/restart churn — so one
+        // benign ALREADY_STARTED race on a foreground reset (2026-12-12
+        // field log, line 7119) tore down advertising and degraded BLE
+        // for the rest of the session.
+        when (BleFailurePolicy.scanAction(errorCode)) {
+            BleFailurePolicy.ScanAction.IGNORE_BENIGN -> {
+                // A scan IS running — the desired state. Keep it, log at
+                // warning, and touch nothing else: no degradation, no
+                // stop/restart, no failure count.
+                Timber.w(
+                    "BLE Scan start raced an already-running scan: $errorCode " +
+                        "($errorDescription); the running scan continues"
+                )
+                isScanning = true
             }
-            ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED -> {
-                Timber.w("BLE scan app registration failed; scheduling retry")
-                scope.launch {
-                    handleScanFailure(Exception("Scan failed: application registration failed (error $errorCode)"))
-                }
+            BleFailurePolicy.ScanAction.TERMINAL -> {
+                Timber.e("BLE Scan failed with error code: $errorCode ($errorDescription)")
+                scanFailures.incrementAndGet()
+                isScanning = false
+                // Only a terminal capability failure degrades the wider
+                // BLE transport.
+                onScanFailure?.invoke()
             }
-            ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED -> {
-                Timber.e("BLE scan feature unsupported on this device; cannot retry")
-                // No retry for unsupported feature
-            }
-            else -> {
+            BleFailurePolicy.ScanAction.RETRY_WITH_BACKOFF -> {
+                // Recoverable stack transient: retry with backoff at
+                // warning level. The advertiser is a sibling function,
+                // not a casualty: no degradation notification here.
+                Timber.w(
+                    "BLE Scan failed with error code: $errorCode " +
+                        "($errorDescription); retrying with backoff"
+                )
+                scanFailures.incrementAndGet()
+                isScanning = false
                 scope.launch {
                     handleScanFailure(Exception("Scan failed with error code: $errorCode ($errorDescription)"))
                 }
@@ -241,7 +244,10 @@ class BleScanner(
      * Schedules a retry after the current backoff delay.
      */
     suspend fun handleScanFailure(e: Exception): Boolean {
-        Timber.e(e, "BLE scan failed")
+        // FOUR-PASS PLAN P1-10: a failure this path handles (retry is
+        // scheduled below) is a warning, not an error — the pre-cure
+        // ERROR here was half of the Dec 12 log's BLE error cluster.
+        Timber.w(e, "BLE scan failed; retry scheduled")
         // On scan failure, trigger backoff and schedule retry
         isScanning = false
         val retryDelay = backoffStrategy.nextDelay()

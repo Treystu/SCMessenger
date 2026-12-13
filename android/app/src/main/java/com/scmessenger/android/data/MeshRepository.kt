@@ -739,6 +739,36 @@ open class MeshRepository(
     private val identitySyncSentPeers = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val deliveredReceiptCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val deliveredReceiptCacheTtlMs = 2L * 60L * 60L * 1000L
+    // FOUR-PASS PLAN Pass 1 / Pass 3 item 1 (P1-1, P1-2, P1-3): the ONE
+    // canonical message-state record for outbound traffic. The router
+    // writes its verdict here (see the attemptDirectSwarmDelivery
+    // wrapper), the receipt matcher reads and writes here (see
+    // onReceiptReceived), and the outbox's retention state is stated
+    // here. Protocol traffic (identity sync, history sync) is prepared
+    // through the core only — it never gets an Android history record
+    // or a pending entry — so it is registered here at each prepare
+    // site; before this record existed, its delivery receipts (which
+    // the core forwards after matching its own outbox) were discarded
+    // as "non-outbound" (FIELD-RCA3 D1, #830 c.7635824026).
+    internal val messageStateBook = MessageStateBook()
+    // FIELD-RCA3 CURE D1: receipts the core authorized against its
+    // durable outbox but that match no local book (e.g. prepared in a
+    // previous process run). Counted and stamped into the diagnostics
+    // bundle so the bookkeeping gap is visible, never silently dropped.
+    private val unmatchedCoreReceiptCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+    internal fun registerProtocolOutbound(messageId: String) {
+        if (messageId.isNotBlank()) {
+            messageStateBook.registerOutbound(messageId, CanonicalMessageKind.PROTOCOL)
+        }
+    }
+
+    internal fun consumeProtocolOutbound(messageId: String): Boolean =
+        messageStateBook.consume(messageId)
+
+    /** FIELD-RCA3 CURE D1/D3: core-authorized receipts with no local
+     *  record, counted since process start; exported in the bundle. */
+    fun getUnmatchedCoreReceiptCount(): Int = unmatchedCoreReceiptCount.get()
     private val pendingReceiptSendJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val receiptSendMaxAttempts = 6
     @Volatile
@@ -1740,6 +1770,15 @@ open class MeshRepository(
                 if (BuildConfig.LAN_ONLY) {
                     meshService?.setLanOnlyMode(true)
                 }
+                // FIELD-RCA3 CURE D3 (#830 c.7635824026): the applied
+                // profile is part of the Android log's own record, so a
+                // field log identifies its build profile from its first
+                // start — the 2026-12-11 log carried no such line and
+                // was misattributed to the wrong build for a full day.
+                Timber.i(
+                    "service_profile lan_only=${BuildConfig.LAN_ONLY} " +
+                    "version=${BuildConfig.VERSION_NAME} git=${BuildConfig.SCM_GIT_HASH}"
+                )
             }
 
             // 1. Start the Rust Core service
@@ -2695,6 +2734,28 @@ open class MeshRepository(
 
                     // Receipt arrival is authoritative over tracking state / retry counter
                     getMessageIdTracking(messageId).recordSuccess()
+
+                    // FOUR-PASS PLAN Pass 1 / Pass 3 item 1: the receipt
+                    // lands in the ONE canonical record first. If this
+                    // node originated the message (user or protocol),
+                    // the record is now DELIVERED with the receipt
+                    // matched — whatever the router's earlier verdict
+                    // said (the f916284a pattern: router all-failed at
+                    // .442, receipt delivered at .548; the record ends
+                    // delivered). The delivery_state line below is the
+                    // reconciliation line the acceptance session reads
+                    // (P1-4): direction=outbound, state=delivered,
+                    // receipt matched, per message ID.
+                    val canonicalRecord = messageStateBook.recordReceipt(messageId)
+                    if (canonicalRecord != null) {
+                        logDeliveryState(
+                            messageId = messageId,
+                            state = "delivered",
+                            detail = "canonical_receipt_matched kind=${canonicalRecord.kind} " +
+                                "direction=outbound router_acked=${canonicalRecord.routerAcked} " +
+                                "status=$normalized"
+                        )
+                    }
                     // [VERBOSE] Step 1: Look up message in history
                     val existingRecord = try {
                         val rec = historyManager?.get(messageId)
@@ -2719,32 +2780,65 @@ open class MeshRepository(
                     )
 
                     if (existingRecord == null || existingRecord.direction != uniffi.api.MessageDirection.SENT) {
-                        Timber.w(
-                            "[RECEIPT-RX] INVALID: Receipt for non-sent message: " +
-                            "msg=$messageId direction=${existingRecord?.direction ?: "null"}"
-                        )
-                        if (hasPendingForReceipt) {
-                            Timber.i(
-                                "[RECEIPT-RX] RECOVERY: Found in pending outbox, marking delivered: msg=$messageId"
-                            )
-                            removePendingOutbound(messageId)
-                            logDeliveryState(
-                                messageId = messageId,
-                                state = "delivered",
-                                detail = "delivery_receipt_recovered_without_history status=$normalized direction=${existingRecord?.direction ?: "missing"}"
-                            )
-                            return
+                        // FIELD-RCA3 CURE D1 (#830 c.7635824026): classify
+                        // before discarding. The core forwarded this
+                        // receipt only after matching it against its own
+                        // durable outbox, so it is positive evidence of
+                        // delivery; the only question is which local book
+                        // it belongs to. The pre-cure handler consulted
+                        // only history + pending and discarded every
+                        // protocol receipt (12 of 12 in the 2026-12-11
+                        // field log were history_sync messages the peer
+                        // had received and receipted).
+                        when (ReceiptClassifier.classify(
+                            hasSentHistoryRecord = false,
+                            hasPendingEntry = hasPendingForReceipt,
+                            isProtocolMessage = messageStateBook.kindOf(messageId) == CanonicalMessageKind.PROTOCOL
+                        )) {
+                            ReceiptDisposition.RECOVER_FROM_PENDING -> {
+                                Timber.i(
+                                    "[RECEIPT-RX] RECOVERY: Found in pending outbox, marking delivered: msg=$messageId"
+                                )
+                                removePendingOutbound(messageId)
+                                logDeliveryState(
+                                    messageId = messageId,
+                                    state = "delivered",
+                                    detail = "delivery_receipt_recovered_without_history status=$normalized direction=${existingRecord?.direction ?: "missing"}"
+                                )
+                                return
+                            }
+                            ReceiptDisposition.CONSUME_PROTOCOL -> {
+                                consumeProtocolOutbound(messageId)
+                                Timber.i(
+                                    "[RECEIPT-RX] PROTOCOL: Receipt for protocol message consumed: msg=$messageId status=$normalized"
+                                )
+                                logDeliveryState(
+                                    messageId = messageId,
+                                    state = "delivered",
+                                    detail = "protocol_receipt_consumed status=$normalized"
+                                )
+                                return
+                            }
+                            else -> {
+                                // RECORD_CORE_AUTHORIZED_UNMATCHED (the
+                                // MARK_DELIVERED arm is unreachable under
+                                // this guard): the core authorized the
+                                // receipt; record the delivery honestly
+                                // and count the bookkeeping gap so it is
+                                // visible in diagnostics.
+                                val unmatchedTotal = unmatchedCoreReceiptCount.incrementAndGet()
+                                Timber.i(
+                                    "[RECEIPT-RX] CORE-AUTHORIZED: Receipt matched core outbox but no local record: " +
+                                    "msg=$messageId status=$normalized unmatched_total=$unmatchedTotal"
+                                )
+                                logDeliveryState(
+                                    messageId = messageId,
+                                    state = "delivered",
+                                    detail = "core_authorized_receipt_no_local_record status=$normalized direction=${existingRecord?.direction ?: "missing"}"
+                                )
+                                return
+                            }
                         }
-                        Timber.d(
-                            "[RECEIPT-RX] IGNORING: No pending outbox entry: " +
-                            "msg=$messageId status=$normalized direction=${existingRecord?.direction ?: "missing"}"
-                        )
-                        logDeliveryState(
-                            messageId = messageId,
-                            state = "pending",
-                            detail = "delivery_receipt_ignored_non_outbound status=$normalized direction=${existingRecord?.direction ?: "missing"}"
-                        )
-                        return
                     }
                     // [VERBOSE] Step 3: Check if already delivered
                     val wasAlreadyDelivered = existingRecord.delivered
@@ -3185,6 +3279,9 @@ open class MeshRepository(
                     return@launch
                 }
                 val syncMessageId = prepared.messageId.trim()
+                // FIELD-RCA3 CURE D1: register protocol traffic so its
+                // delivery receipt is consumed as protocol, not discarded.
+                registerProtocolOutbound(syncMessageId)
 
                 // Use targeted delivery (swarm + BLE fallback) for identity sync
                 val contact = contactManager?.list()?.firstOrNull {
@@ -3277,6 +3374,9 @@ open class MeshRepository(
                     return@launch
                 }
                 val syncMessageId = prepared.messageId.trim()
+                // FIELD-RCA3 CURE D1: register protocol traffic so its
+                // delivery receipt is consumed as protocol, not discarded.
+                registerProtocolOutbound(syncMessageId)
 
                 val contact = contactManager?.list()?.firstOrNull { it.peerId == normalizedRoute || parseRoutingHints(it.notes).libp2pPeerId == normalizedRoute }
                 val hints = parseRoutingHints(contact?.notes)
@@ -3349,6 +3449,9 @@ open class MeshRepository(
                         continue
                     }
                     val syncMessageId = prepared.messageId.trim()
+                    // FIELD-RCA3 CURE D1: register protocol traffic so its
+                    // delivery receipt is consumed as protocol, not discarded.
+                    registerProtocolOutbound(syncMessageId)
 
                     val delivery = attemptDirectSwarmDelivery(routeCandidates, allListeners, prepared.envelopeData, wifiPeerId ?: hints.wifiPeerId, hints.blePeerId, traceMessageId = syncMessageId)
                     // UNIFICATION_V3 R1: history_sync_data is never receipt-acked; clear
@@ -6098,6 +6201,17 @@ open class MeshRepository(
             )
 
             var coreEnqueued = false
+            // FIELD-RCA3 CURE D2 (#830 c.7635824026): the prepared message's
+            // identity, hoisted into catch scope. On the exception path the
+            // catch must be able to write the Android pending-outbox entry
+            // for exactly the message the core is holding; before this cure
+            // the ID/envelope were try-local, so the catch could only
+            // suppress the exception and the message vanished from every
+            // Android-side book (the field log's pending_outbox=0 eleven
+            // seconds after two failed sends).
+            var preparedMessageId: String? = null
+            var preparedEnvelope: ByteArray? = null
+            var preparedRecipientKey: String? = null
             try {
                 historyManager?.add(initialRecord)
                 historyManager?.flush()
@@ -6184,6 +6298,10 @@ open class MeshRepository(
                     return@withContext
                 }
                 val encryptedData = prepared.envelopeData
+                // FIELD-RCA3 CURE D2: hoist for the catch path (see above).
+                preparedMessageId = realMessageId
+                preparedEnvelope = encryptedData
+                preparedRecipientKey = finalPublicKey
 
                 // 5. Reconcile message IDs: update the initial history record to use
                 // Core's wire message ID. Delivery receipts and markMessageSent are
@@ -6222,6 +6340,14 @@ open class MeshRepository(
                         Timber.w(e, "Failed to reconcile message ID; delivery tracking may be unreliable")
                     }
                 }
+
+                // FOUR-PASS PLAN Pass 1 / Pass 3 item 1: register the
+                // user message in the ONE canonical record at prepare
+                // time, under the core's wire ID — the same ID the
+                // router verdict (attempt wrapper) and the receipt
+                // matcher (onReceiptReceived) will consult. Before this
+                // record, those three paths kept separate books.
+                messageStateBook.registerOutbound(realMessageId, CanonicalMessageKind.USER)
 
                 logDeliveryState(
                     messageId = realMessageId,
@@ -6303,6 +6429,52 @@ open class MeshRepository(
                 Timber.e(e, "Failed to send message to $normalizedPeerId")
 
                 if (coreEnqueued) {
+                    // FIELD-RCA3 CURE D2 (#830 c.7635824026): the core
+                    // holds this message in its durable outbox, but the
+                    // Android pending queue — the book the diagnostics
+                    // count, the UI retry state, and the receipt
+                    // handler's recovery path all read — never got an
+                    // entry on the exception path, so the send read as
+                    // silently dropped (field: pending_outbox=0 eleven
+                    // seconds after two failed sends, both aborted by a
+                    // shared Job cancellation). Write the entry BEFORE
+                    // any return, under NonCancellable so the bookkeeping
+                    // lands even when the failure is the caller's own
+                    // cancellation; the flush loop (repository scope)
+                    // owns retry from here.
+                    val pendingId = preparedMessageId
+                    val pendingEnvelope = preparedEnvelope
+                    if (pendingId != null && pendingEnvelope != null) {
+                        try {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                                enqueuePendingOutbound(
+                                    historyRecordId = pendingId,
+                                    peerId = normalizedPeerId,
+                                    routePeerId = null,
+                                    listeners = emptyList(),
+                                    encryptedData = pendingEnvelope,
+                                    initialAttemptCount = 1,
+                                    initialDelaySec = 0,
+                                    strictBleOnlyMode = false,
+                                    recipientIdentityId = preparedRecipientKey,
+                                    intendedDeviceId = null
+                                )
+                            }
+                            Timber.i(
+                                "Send exception path: retained message $pendingId in Android pending outbox " +
+                                "(core outbox also holds it): ${e.message}"
+                            )
+                        } catch (enqueueError: Exception) {
+                            if (enqueueError is kotlinx.coroutines.CancellationException) throw enqueueError
+                            Timber.e(enqueueError, "Failed to retain message $pendingId in pending outbox on send exception path")
+                        }
+                    } else {
+                        Timber.w("Send exception path: core enqueued but prepared identity unavailable; cannot write pending entry")
+                    }
+                    // Structured concurrency is not a send outcome: a
+                    // cancellation must propagate as cancellation, not be
+                    // swallowed and re-labelled a completed send.
+                    if (e is kotlinx.coroutines.CancellationException) throw e
                     Timber.i("Suppressing exception because message was successfully enqueued in core outbox: ${e.message}")
                     return@withContext
                 }
@@ -8392,7 +8564,61 @@ open class MeshRepository(
 
     // UNIFICATION: promiscuous relay — every node assists (relay for anyone), but messaging is contact-gated.
     // This function logs every relay attempt with peerId, transport, isKnownContact for mesh perfection verification.
+    /**
+     * FOUR-PASS PLAN Pass 1 / Pass 3 item 1: every delivery attempt —
+     * initial send, outbox retry, identity/history sync — funnels
+     * through this wrapper so the router's verdict is written into the
+     * ONE canonical message-state record ([messageStateBook]) at a
+     * single choke point. Before this wrapper, the router's verdict
+     * lived only in its own accounting and could contradict the receipt
+     * channel about the same message ID (f916284a, FIELD-RCA3 P1-3).
+     * The verdict is recorded against the caller-supplied trace ID;
+     * unregistered IDs (custody/relay traffic for other nodes) are not
+     * this node's outbound book and are left untracked.
+     */
     private suspend fun attemptDirectSwarmDelivery(
+        routePeerCandidates: List<String>,
+        listeners: List<String>,
+        encryptedData: ByteArray,
+        wifiPeerId: String? = null,
+        blePeerId: String? = null,
+        traceMessageId: String? = null,
+        attemptContext: String = "send",
+        strictBleOnlyOverride: Boolean? = null,
+        recipientIdentityId: String? = null,
+        intendedDeviceId: String? = null
+    ): DeliveryAttemptResult {
+        val result = attemptDirectSwarmDeliveryInternal(
+            routePeerCandidates = routePeerCandidates,
+            listeners = listeners,
+            encryptedData = encryptedData,
+            wifiPeerId = wifiPeerId,
+            blePeerId = blePeerId,
+            traceMessageId = traceMessageId,
+            attemptContext = attemptContext,
+            strictBleOnlyOverride = strictBleOnlyOverride,
+            recipientIdentityId = recipientIdentityId,
+            intendedDeviceId = intendedDeviceId
+        )
+        val trackedId = traceMessageId?.takeIf { it.isNotBlank() }
+        if (trackedId != null) {
+            val record = messageStateBook.recordRouterVerdict(trackedId, result.acked)
+            if (record != null) {
+                if (result.terminalFailureCode != null) {
+                    messageStateBook.markRejected(trackedId)
+                }
+                logDeliveryState(
+                    messageId = trackedId,
+                    state = record.state.name.lowercase(),
+                    detail = "canonical_router_verdict acked=${result.acked} ctx=$attemptContext " +
+                        "receipt_matched=${record.receiptMatched}"
+                )
+            }
+        }
+        return result
+    }
+
+    private suspend fun attemptDirectSwarmDeliveryInternal(
         routePeerCandidates: List<String>,
         listeners: List<String>,
         encryptedData: ByteArray,
